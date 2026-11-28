@@ -89,8 +89,9 @@ CRUNCH_WARNING = """
 """
 
 
-def hr(*parts):
-    print(*parts, flush=True)
+def hr(*parts, **kw):
+    kw.setdefault('flush', True)
+    print(*parts, **kw)
 
 
 def digest_bytes(data):
@@ -388,11 +389,18 @@ def find_crunch(explicit):
         assert p.is_file(), '找不到 crunch_x64.exe: %s' % explicit
         return p
     here = Path(__file__).resolve().parent
-    for base in (here, here / 'crunch', here.parent, Path('E:/application')):
-        if not base.is_dir():
-            continue
-        for p in base.rglob('crunch_x64.exe'):
-            return p
+    # 只做有界查找：不做整盘 rglob，避免在超大目录里卡住
+    direct = [here / 'crunch_x64.exe', here / 'crunch' / 'crunch_x64.exe',
+              here.parent / 'crunch_x64.exe', here.parent / 'crunch' / 'crunch_x64.exe']
+    for c in direct:
+        if c.is_file():
+            return c
+    for base in (here, here.parent):
+        try:
+            for p in base.glob('*/crunch_x64.exe'):
+                return p
+        except OSError:
+            pass
     return None
 
 
@@ -466,6 +474,51 @@ def _probe_with_copy(dirpath, exe):
         return False
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+
+
+def make_stage(dest):
+    """在目标旁边建临时目录；某些安全策略会禁止特定二进制写入游戏目录，逐级降级。"""
+    trials = [dest.parent,
+              Path(__file__).resolve().parent,
+              Path(os.environ.get('TEMP', str(Path.home()))),
+              Path.home()]
+    errors = []
+    for base in trials:
+        try:
+            if not base.is_dir():
+                continue
+            path = Path(tempfile.mkdtemp(prefix=dest.name + '.building-', dir=base))
+            if base != dest.parent:
+                hr('!! 注意：无法在 %s 下创建目录（被安全策略拒绝）' % dest.parent)
+                hr('   改在 %s 下工作，完成后会搬回目标位置。' % base)
+            return path
+        except OSError as exc:
+            errors.append('%s: %s' % (base, exc))
+    raise SystemExit(
+        '无法创建任何临时工作目录：\n  ' + '\n  '.join(errors) +
+        '\n\n若这里出现「拒绝访问」，说明当前 python.exe 被安全策略限制写入该位置；\n'
+        '请改用系统安装的 Python，或把游戏/工具移到允许写入的目录。')
+
+
+def publish_stage(stage, dest):
+    """把成品搬到最终位置：同盘用原子改名，跨盘退化为复制。"""
+    try:
+        Path(stage).rename(dest)
+        return
+    except OSError:
+        pass
+    hr('   跨盘或权限受限，改为复制到目标位置…')
+    try:
+        shutil.copytree(stage, dest)
+    except OSError as exc:
+        raise SystemExit(
+            '无法把成品写入 %s（%s）。\n'
+            '常见原因：该目录被安全软件/受控文件夹访问限制，或当前 python.exe 未被信任。\n'
+            '办法：把游戏移到普通目录，或改用系统安装的 Python 运行本脚本。\n'
+            '当前成品仍保留在：%s' % (dest, exc, stage))
+    shutil.rmtree(stage, ignore_errors=True)
 
 
 def choose_scratch(root, exe, explicit=None):
@@ -847,7 +900,7 @@ def main():
             return 0
 
     start = time.perf_counter()
-    stage = Path(tempfile.mkdtemp(prefix=dest.name + '.building-', dir=root.parent))
+    stage = make_stage(dest)
     scratch = None
     hr('工作目录 : %s' % stage)
     try:
@@ -858,7 +911,7 @@ def main():
                 raise SystemExit('找不到 crunch_x64.exe，请放到脚本目录或用 --crunch-exe 指定')
             if digest_file(exe) != CRUNCH_HASH:
                 hr('   注意：crunch_x64.exe 不是已验证版本，继续但请自行验证')
-            hr('扫描纹理引用…')
+            hr('扫描纹理引用…', flush=True)
             regions, unsafe, bad = crunch_plan(data, nodes)
             hr('  已解析纹理区域 %d 个；无法解析的文件 %d 个' % (len(regions), len(bad)))
             if unsafe:
@@ -948,7 +1001,7 @@ def main():
         out_files = [p for p in stage.rglob('*') if p.is_file()]
         stats['output_bytes'] = sum(p.stat().st_size for p in out_files)
         stats['files'] = len(out_files)
-        stage.rename(dest)
+        publish_stage(stage, dest)
         (dest / '_pack_info.json').write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding='utf-8')
         hr('')
         hr('完成：%s' % dest)
