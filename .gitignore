@@ -1,0 +1,18 @@
+# 打包产物
+dist/
+*.zip
+*.tar.gz
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 本地便携环境（由 tools/build_portable.py 生成，不入库）
+python/
+
+# 编辑器 / 系统
+.vs/
+.idea/
+Thumbs.db
+desktop.ini
