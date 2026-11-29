@@ -1,0 +1,7 @@
+# 统一换行：源码与文档用 LF，批处理必须是 CRLF（cmd.exe 对 LF-only 的 .bat 处理不稳）
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.exe binary
+*.zip binary
+*.png binary
