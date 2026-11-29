@@ -20,10 +20,10 @@ PY_URL = ('https://github.com/astral-sh/python-build-standalone/releases/downloa
           f'{PY_TAG}/cpython-{PY_VERSION}%2B{PY_TAG}-x86_64-pc-windows-msvc-install_only.tar.gz')
 
 DEPS = ['UnityPy==1.25.3', 'lz4==4.4.5', 'numpy==2.3.5',
-        'Pillow==12.0.0', 'texture2ddecoder==1.0.6']
+        'Pillow==12.0.0', 'texture2ddecoder==1.0.6', 'tkinterdnd2==0.4.2']
 # 这两个包捆绑 FMOD 私有库（授权不允许随意再分发），且本工具用不到音频解码
 DROP = ['fmod_toolkit', 'pyfmodex', 'pip']
-VERSION = 'v1.0.1'
+VERSION = 'v1.0.2'
 
 
 def run(cmd, **kw):
@@ -56,7 +56,7 @@ def main():
 
         stage = work / 'unityfs-container-portable'
         stage.mkdir()
-        for name in ('pack.py', 'Pack.bat', 'README.md', 'INSTALL.md',
+        for name in ('pack.py', 'Pack.bat', 'gui.py', 'GUI.bat', 'README.md', 'INSTALL.md',
                      'LICENSE', 'THIRD_PARTY_NOTICES.md'):
             shutil.copy2(repo / name, stage / name)
         shutil.copytree(repo / 'licenses', stage / 'licenses')
@@ -70,8 +70,8 @@ def main():
         else:
             print('警告：未找到 crunch/crunch_x64.exe，发布包不含 Crunch 模式', flush=True)
 
-        # 精简：去掉不需要的调试符号与 tk
-        for pat in ('*.pdb', 'tcl', 'Lib/test', 'Lib/idlelib', 'Lib/tkinter', 'Lib/turtledemo'):
+        # 精简：保留 GUI 需要的 Tk/Tcl，只去掉测试与调试文件
+        for pat in ('*.pdb', 'Lib/test', 'Lib/idlelib', 'Lib/turtledemo'):
             for p in stage.rglob(pat):
                 shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
 

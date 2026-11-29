@@ -25,6 +25,8 @@
 | fsspec | 2026.9.0 | BSD-3-Clause |
 | archspec | 0.2.8 | Apache-2.0 OR MIT |
 | Pillow | 12.0.0 | MIT-CMU（HPND 变体） |
+| tkinterdnd2 | 0.4.2 | MIT | GUI 拖放封装，原文见 `licenses/tkinterdnd2-MIT.txt` |
+| tkdnd | 2.9.4 | tkdnd license.terms | tkinterdnd2 0.4.2 wheel 内的原生拖放扩展；许可原文见 `licenses/tkdnd-license-terms.txt` |
 
 ## Crunch 编码器
 

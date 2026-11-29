@@ -25,24 +25,27 @@ if not exist "%PKG%" (
 )
 
 rem Prefer the bundled portable runtime shipped in the release package.
-set "PY="
-if exist "%HERE%python\python.exe" set "PY=%HERE%python\python.exe"
+set "PYEXE="
+set "PYARGS="
+rem PYEXE is quoted where it is used, so a path with spaces/&/() is fine.
+rem PYARGS is appended verbatim, so it must stay space-free (e.g. -3).
+if exist "%HERE%python\python.exe" call :probe "%HERE%python\python.exe" ""
 
 rem Otherwise pick the first interpreter that really has the required modules.
-if not defined PY call :probe "E:\application\anaconda\python.exe"
-if not defined PY call :probe "py -3"
-if not defined PY call :probe "python"
-if not defined PY call :probe "python3"
+if not defined PYEXE call :probe "E:\application\anaconda\python.exe" ""
+if not defined PYEXE call :probe "py.exe" "-3"
+if not defined PYEXE call :probe "python.exe" ""
+if not defined PYEXE call :probe "python3.exe" ""
 
-if not defined PY (
+if not defined PYEXE (
   echo [ERROR] No usable Python 3 found.
   echo         Need Python 3.9+ with: UnityPy lz4 numpy Pillow
-  echo         If you have one, edit this file and set PY to its full path.
+  echo         If you have one, edit this file and set PYEXE to its full path.
   pause
   exit /b 1
 )
 
-%PY% "%PKG%" %*
+"%PYEXE%" %PYARGS% "%PKG%" %*
 set "RC=%ERRORLEVEL%"
 echo.
 if not "%RC%"=="0" (
@@ -52,6 +55,8 @@ pause
 exit /b %RC%
 
 :probe
-%~1 -c "import UnityPy, lz4, numpy, PIL" >nul 2>&1
-if %ERRORLEVEL%==0 set "PY=%~1"
+"%~1" %~2 -c "import UnityPy, lz4, numpy, PIL" >nul 2>&1
+if errorlevel 1 exit /b 0
+set "PYEXE=%~1"
+set "PYARGS=%~2"
 exit /b 0
