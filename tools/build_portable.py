@@ -23,7 +23,7 @@ DEPS = ['UnityPy==1.25.3', 'lz4==4.4.5', 'numpy==2.3.5',
         'Pillow==12.0.0', 'texture2ddecoder==1.0.6', 'tkinterdnd2==0.4.2']
 # 这两个包捆绑 FMOD 私有库（授权不允许随意再分发），且本工具用不到音频解码
 DROP = ['fmod_toolkit', 'pyfmodex', 'pip']
-VERSION = 'v1.0.2'
+VERSION = 'v1.0.3'
 
 
 def run(cmd, **kw):

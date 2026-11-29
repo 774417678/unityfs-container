@@ -34,6 +34,8 @@ except Exception:
 class App(RootBase):
     def __init__(self):
         super().__init__()
+        self.busy = False
+        self._closing = False
         self.title('Unity 容器打包器')
         self.geometry('820x590')
         self.minsize(680, 500)
@@ -176,6 +178,8 @@ class App(RootBase):
         self.queue.put(('done', code))
 
     def _poll(self):
+        if self._closing:
+            return
         try:
             while True:
                 kind, value = self.queue.get_nowait()
@@ -209,14 +213,22 @@ class App(RootBase):
         self.after(100, self._poll)
 
     def _on_close(self):
-        if self.busy and self.proc is not None and self.proc.poll() is None:
+        if self._closing:
+            return
+        proc = self.proc
+        if getattr(self, 'busy', False) and proc is not None and proc.poll() is None:
             if not messagebox.askyesno('正在打包', '关闭窗口会停止打包，且可能留下 .building- 中间目录。\n\n确定停止并退出？', parent=self):
                 return
-            self.proc.terminate()
             try:
-                self.proc.wait(timeout=5)
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
+                proc.kill()
+                proc.wait()
+        self._closing = True
         self.destroy()
 
     def _open_output(self):
