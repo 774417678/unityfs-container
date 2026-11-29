@@ -1,6 +1,6 @@
 # 直接使用发布包（推荐）
 
-到 [Releases](../../releases) 下载 `unityfs-container-portable-v1.0.0.zip`，解压后得到：
+到 [Releases](../../releases) 下载最新的 `unityfs-container-portable-v*.zip`，解压后得到：
 
 ```
 unityfs-container-portable/
