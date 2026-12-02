@@ -135,8 +135,13 @@ GUI 读取命令行输出中的百分比并更新进度条；速度、ETA 和阶
    - `.resource`（FSB5 音频）、`Managed/*.dll`、`StreamingAssets/**`、配置文件 → **不进包**，原样复制
 2. **不改任何引用**：Unity 的序列化引用写的是裸文件名（`sharedassets0.assets.resS`），
    播放器把 `data.unity3d` 挂载进 `_Data` 后按名解析。所以节点名必须**保持原名、原大小写、用 `/` 分隔**。
-3. **写 UnityFS v7**：头 `UnityFS\0` + 版本 7 + `5.x.x` + 引擎版本（从 `globalgamemanagers`
-   自动读取）；块表 LZ4、头后 16 字节对齐、flags `0x42`。
+3. **按引擎版本写 UnityFS**：头 `UnityFS\0` + 格式版本 + `5.x.x` + 引擎版本（从 `globalgamemanagers`
+   自动读取）；块表 LZ4、flags `0x42`。
+   - 引擎 **≥ 2019.4.15** → 格式 **7**，块表在头后 **16 字节对齐**；
+   - 引擎 **< 2019.4.15**（如 2018.4.x、2017.x）→ 格式 **6**，块表**紧跟头部、不填充**。
+
+   这条不能写死：拿格式 7 喂 2018.4 的播放器，它会从被填充字节错开的位置读块表，
+   `globalgamemanagers` 加载失败，启动即弹 `Failed to initialize player`。
 4. **数据块**：128 KiB 一块，逐块 LZ4HC（codec 3）；**压不小的块按原始字节存（codec 0）**，
    所以不会因压缩变差。
 5. **验收**：写完后按块表逐节点解压、比对源文件 SHA-256，再检查目录项/偏移/长度一致，
@@ -159,6 +164,7 @@ GUI 读取命令行输出中的百分比并更新进度条；速度、ETA 和阶
 
 | 现象 | 可能原因 | 处理 |
 |---|---|---|
+| 启动即弹 `Failed to initialize player` | 容器格式版本与引擎不符（2019.4.15 之前只认 UnityFS 6，块表不许对齐） | 工具已按引擎版本自动选 6/7；仍报错请贴 `Player.log` |
 | 启动即退出，日志报找不到资源 | 节点名/大小写/斜杠不对 | 检查 `_Data` 里原始文件名，不要改名 |
 | 画面花屏或黑屏 | 把不该进包的文件也包了（如 `.resource`） | 用 `--loose` 输出松散文件对照，逐个排除 |
 | 报 `CRC Mismatch` / `invalid object` | 这是 **Addressables bundle** 场景，不是本工具目标 | 本工具只处理松散 `_Data`，别碰 `StreamingAssets/aa/**` |
