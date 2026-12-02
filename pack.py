@@ -311,12 +311,33 @@ def _lzma_block_unpack(data, expected_size=None):
     return out
 
 
+ARCHIVE_V6, ARCHIVE_V7 = 6, 7
+ALIGNED_SINCE = (2019, 4, 15)   # 从这个版本起 Unity 写出 UnityFS 7（块表 16 字节对齐）
+
+
+def archive_layout(engine_version):
+    """按引擎版本选 UnityFS 格式，返回 (格式版本, 块表是否 16 字节对齐)。
+
+    Unity 2019.4.15 之前的引擎（Unity 5.x ~ 2019.4 早期，例如 2018.4.x）只会写/读
+    格式 6：块表紧跟在头部固定字段之后，**不做对齐**。
+    把格式 7 喂给格式 6 的播放器时，它会从错开的位置读块表，globalgamemanagers
+    加载失败，启动即弹 "Failed to initialize player"。
+    拿不到版本号时退回 v6：新引擎能读旧格式，旧引擎读不了新格式。
+    """
+    m = re.match(r'(\d+)\.(\d+)\.(\d+)', engine_version or '')
+    version = tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+    if version >= ALIGNED_SINCE:
+        return ARCHIVE_V7, True
+    return ARCHIVE_V6, False
+
+
 def build_bundle(nodes, out_path, version, level=9, codec='lz4hc', progress=None):
-    """nodes: [(name, Path, flag)] -> UnityFS v7。
+    """nodes: [(name, Path, flag)] -> UnityFS（格式版本由 version 决定）。
     codec: 'lz4hc'（默认，128 KiB 块）或 'lzma'（4 MiB 块，更小但解码更慢）。
     """
     lz4 = _lz4()
     block = BLOCK if codec == 'lz4hc' else 4 * 1024 * 1024
+    fmt, aligned = archive_layout(version)
 
     def pack(b):
         if codec == 'lzma':
@@ -326,7 +347,7 @@ def build_bundle(nodes, out_path, version, level=9, codec='lz4hc', progress=None
         z = lz4.compress(b, mode='high_compression', compression=level, store_size=False)
         return z, 3
 
-    header = b'UnityFS\0' + struct.pack('>I', 7) + b'5.x.x\x00' + version.encode() + b'\x00'
+    header = b'UnityFS\0' + struct.pack('>I', fmt) + b'5.x.x\x00' + version.encode() + b'\x00'
     table, entries = [], []
     raw_offset = 0
     bar = progress or Progress(sum(n[1].stat().st_size for n in nodes), '打包中')
@@ -351,7 +372,9 @@ def build_bundle(nodes, out_path, version, level=9, codec='lz4hc', progress=None
         info += struct.pack('>I', len(entries))
         info += b''.join(struct.pack('>QQI', o, n, k) + s.encode() + b'\0' for o, n, k, s in entries)
         zinfo = lz4.compress(info, store_size=False)
-        align = (len(header) + 20 + 15) // 16 * 16
+        # 格式 7 要求块表落在 16 字节边界；格式 6 必须紧跟头部，多一个填充字节都会读错
+        fixed = header + struct.pack('>QIII', 0, len(zinfo), len(info), 0x42)
+        align = (len(fixed) + 15) // 16 * 16 if aligned else len(fixed)
         total = align + len(zinfo) + data.tell()
         with Path(out_path).open('xb') as out:
             out.write((header + struct.pack('>QIII', total, len(zinfo), len(info), 0x42)).ljust(align, b'\0'))
@@ -374,12 +397,14 @@ def verify_bundle(path, nodes, progress=None):
     lz4 = _lz4()
     with Path(path).open('rb') as f:
         assert _cstr(f) == 'UnityFS', '签名错误'
-        f.read(4)
+        fmt, = struct.unpack('>I', f.read(4))
+        assert fmt in (ARCHIVE_V6, ARCHIVE_V7), '格式版本异常: %d' % fmt
         _cstr(f)
         _cstr(f)
         total, zlen, dlen, flags = struct.unpack('>QIII', f.read(20))
         assert total == Path(path).stat().st_size and flags == 0x42, '头部不一致'
-        f.seek((f.tell() + 15) // 16 * 16)
+        if fmt >= ARCHIVE_V7:      # 只有格式 7 起块表才对 16 字节对齐
+            f.seek((f.tell() + 15) // 16 * 16)
         info = lz4.decompress(f.read(zlen), uncompressed_size=dlen)
         cnt, = struct.unpack_from('>I', info, 16)
         table = iter(struct.iter_unpack('>IIH', info[20:20 + 10 * cnt]))
@@ -462,7 +487,7 @@ def safe_relpath(name):
 
 
 def parse_bundle(path):
-    """严格解析本工具生成的 UnityFS v7 容器；任何异常都抛 PackedError。
+    """严格解析本工具生成的 UnityFS 6/7 容器；任何异常都抛 PackedError。
 
     不依赖 UnityPy 的宽容读取：头部、块表、节点表、块与节点的铺满关系、
     以及归档 EOF 都必须精确成立。
@@ -479,8 +504,8 @@ def parse_bundle(path):
         if len(raw) != 4:
             raise PackedError('容器头被截断：%s' % p.name)
         version = struct.unpack('>I', raw)[0]
-        if version != 7:
-            raise PackedError('不支持的 UnityFS 版本 %d（本工具只处理自己生成的 v7 容器）' % version)
+        if version not in (ARCHIVE_V6, ARCHIVE_V7):
+            raise PackedError('不支持的 UnityFS 版本 %d（本工具只处理自己生成的 6/7）' % version)
         _header_str(f, what='生成器版本')
         revision = _header_str(f, what='引擎版本')
 
@@ -500,7 +525,8 @@ def parse_bundle(path):
         if zlen <= 0 or dlen <= 0 or dlen > (1 << 28) or zlen > size:
             raise PackedError('blocksInfo 长度非法：压缩 %d / 解压 %d' % (zlen, dlen))
 
-        align = (f.tell() + 15) // 16 * 16
+        # 格式 7 的块表 16 字节对齐；格式 6 紧接头部，不能跳过任何填充
+        align = (f.tell() + 15) // 16 * 16 if version >= ARCHIVE_V7 else f.tell()
         if align + zlen > size:
             raise PackedError('blocksInfo 超出文件范围')
         f.seek(align)
