@@ -29,6 +29,16 @@ VOID = {'解包内容', '重绘用', '回封补丁', 'unpacked', '备份', 'back
 ARCHIVES = {'.rar', '.zip', '.7z', '.tar', '.gz'}
 TOOL_HOME = Path(__file__).resolve().parent
 
+# 本工具自己写的标记文件：不参与打包，也不会被复制进成品
+MARKERS = {'_pack_info.json', '_unpack_info.json'}
+PACK_TAGS = ('_容器LZMACrunch版', '_容器LZMA版', '_容器Crunch版', '_容器版')
+UNPACK_TAG = '_拆包版'
+BUNDLE_NAME = 'data.unity3d'
+
+
+class PackedError(ValueError):
+    """打包容器不受支持、已损坏，或存在歧义（拆包/检查时抛出）。"""
+
 
 def is_void(root, rel):
     """工作产物目录、以及工具自身所在目录都不进入成品。"""
@@ -275,9 +285,30 @@ def _lzma_block(data, preset=6):
     }])
 
 
-def _lzma_block_unpack(data):
-    import UnityPy.helpers.CompressionHelper as ch
-    return ch.decompress_lzma(data)
+def _lzma_block_unpack(data, expected_size=None):
+    """解裸 LZMA1 流；容器读取时限制输出不超过声明块长度。"""
+    if len(data) < 6:
+        raise PackedError('LZMA 块过短')
+    if expected_size is not None and not 0 <= expected_size <= 4 * 1024 * 1024:
+        raise PackedError('LZMA 块声明长度超过 4 MiB 上限')
+    props = data[0]
+    if props >= 9 * 5 * 5:
+        raise PackedError('LZMA 属性字节非法：%d' % props)
+    lc, rest = props % 9, props // 9
+    lp, pb = rest % 5, rest // 5
+    dict_size = int.from_bytes(data[1:5], 'little')
+    if not 4096 <= dict_size <= 1 << 30:
+        raise PackedError('LZMA 字典过大或过小：%d' % dict_size)
+    dec = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[{
+        'id': lzma.FILTER_LZMA1, 'dict_size': dict_size,
+        'lc': lc, 'lp': lp, 'pb': pb}])
+    try:
+        out = dec.decompress(data[5:], max_length=(expected_size + 1) if expected_size is not None else -1)
+    except lzma.LZMAError as exc:
+        raise PackedError('LZMA 块解压失败：%s' % exc)
+    if expected_size is not None and (len(out) != expected_size or not dec.eof or dec.unused_data):
+        raise PackedError('LZMA 块长度/结束标记不符：%d != %d' % (len(out), expected_size))
+    return out
 
 
 def build_bundle(nodes, out_path, version, level=9, codec='lz4hc', progress=None):
@@ -380,6 +411,388 @@ def verify_bundle(path, nodes, progress=None):
             assert sha.hexdigest() == digest_file(src), '内容不一致: %s' % name
         assert pos == len(info) and next(table, None) is None and f.tell() == total
         bar.finish()
+
+
+# ------------------------------------------------- UnityFS 严格解析 / 拆包
+_BAD_CHARS = set('<>:"|?*')
+_RESERVED = {'CON', 'PRN', 'AUX', 'NUL'} | {'COM%d' % i for i in range(1, 10)} | \
+            {'LPT%d' % i for i in range(1, 10)}
+
+
+def _header_str(f, limit=512, what='头部字符串'):
+    out = bytearray()
+    while True:
+        b = f.read(1)
+        if b == b'':
+            raise PackedError('%s未结束（文件可能被截断）' % what)
+        if b == b'\x00':
+            try:
+                return out.decode('utf-8')
+            except UnicodeDecodeError:
+                raise PackedError('%s不是合法 UTF-8' % what)
+        if len(out) >= limit:
+            raise PackedError('%s过长' % what)
+        out += b
+
+
+def safe_relpath(name):
+    """校验容器内的扁平相对路径：拒绝绝对路径、盘符、穿越、Windows 保留名。"""
+    if not isinstance(name, str) or not name:
+        raise PackedError('节点名为空')
+    if '\x00' in name:
+        raise PackedError('节点名含 NUL：%r' % name)
+    if name.startswith('/') or name.startswith('\\'):
+        raise PackedError('节点名是绝对路径：%r' % name)
+    if len(name) >= 2 and name[1] == ':':
+        raise PackedError('节点名带盘符：%r' % name)
+    if '\\' in name:
+        raise PackedError('节点名含反斜杠（不是本工具生成的容器）：%r' % name)
+    for part in name.split('/'):
+        if part in ('', '.', '..'):
+            raise PackedError('节点名含非法路径段：%r' % name)
+        if any(ch in _BAD_CHARS or ord(ch) < 32 for ch in part):
+            raise PackedError('节点名含非法字符：%r' % name)
+        if part != part.rstrip('. '):
+            raise PackedError('节点名以点或空格结尾：%r' % name)
+        if part.split('.')[0].upper() in _RESERVED:
+            raise PackedError('节点名使用了 Windows 保留名：%r' % name)
+        if len(part) > 255:
+            raise PackedError('节点名单段过长：%r' % name)
+    return name
+
+
+def parse_bundle(path):
+    """严格解析本工具生成的 UnityFS v7 容器；任何异常都抛 PackedError。
+
+    不依赖 UnityPy 的宽容读取：头部、块表、节点表、块与节点的铺满关系、
+    以及归档 EOF 都必须精确成立。
+    """
+    p = Path(path)
+    try:
+        size = p.stat().st_size
+    except OSError as exc:
+        raise PackedError('无法读取容器：%s（%s）' % (p, exc))
+    with p.open('rb') as f:
+        if f.read(8) != b'UnityFS\x00':
+            raise PackedError('不是 UnityFS 容器（签名不匹配）：%s' % p.name)
+        raw = f.read(4)
+        if len(raw) != 4:
+            raise PackedError('容器头被截断：%s' % p.name)
+        version = struct.unpack('>I', raw)[0]
+        if version != 7:
+            raise PackedError('不支持的 UnityFS 版本 %d（本工具只处理自己生成的 v7 容器）' % version)
+        _header_str(f, what='生成器版本')
+        revision = _header_str(f, what='引擎版本')
+
+        hdr = f.read(20)
+        if len(hdr) != 20:
+            raise PackedError('容器头被截断：%s' % p.name)
+        total, zlen, dlen, flags = struct.unpack('>QIII', hdr)
+        compression = flags & 0x3F
+        if flags & 0x80:
+            raise PackedError('不支持的容器布局（blocksInfo 位于文件尾）')
+        if not flags & 0x40:
+            raise PackedError('不支持的容器布局（blocksInfo 未与目录合并）')
+        if compression not in (0, 1, 2, 3):
+            raise PackedError('未知的块压缩类型：%d' % compression)
+        if total != size:
+            raise PackedError('容器总长与文件大小不一致（可能被截断）：头部 %d / 实际 %d' % (total, size))
+        if zlen <= 0 or dlen <= 0 or dlen > (1 << 28) or zlen > size:
+            raise PackedError('blocksInfo 长度非法：压缩 %d / 解压 %d' % (zlen, dlen))
+
+        align = (f.tell() + 15) // 16 * 16
+        if align + zlen > size:
+            raise PackedError('blocksInfo 超出文件范围')
+        f.seek(align)
+        blob = f.read(zlen)
+        if len(blob) != zlen:
+            raise PackedError('blocksInfo 被截断')
+        try:
+            info = _lz4().decompress(blob, uncompressed_size=dlen)
+        except Exception as exc:
+            raise PackedError('无法解压 blocksInfo：%s' % exc)
+        if len(info) != dlen:
+            raise PackedError('blocksInfo 解压长度不符：%d != %d' % (len(info), dlen))
+        if info[:16] != b'\x00' * 16:
+            raise PackedError('blocksInfo 保留字段非零')
+        if len(info) < 20:
+            raise PackedError('blocksInfo 过短')
+
+        cnt = struct.unpack_from('>I', info, 16)[0]
+        if 20 + 10 * cnt + 4 > len(info):
+            raise PackedError('块表越界：%d 块' % cnt)
+        blocks = [tuple(t) for t in struct.iter_unpack('>IIH', info[20:20 + 10 * cnt])]
+        pos = 20 + 10 * cnt
+        ncnt = struct.unpack_from('>I', info, pos)[0]
+        pos += 4
+        if ncnt == 0:
+            raise PackedError('容器里没有任何节点（空包）')
+
+        nodes, offset = [], 0
+        seen = set()
+        for _ in range(ncnt):
+            if pos + 20 > len(info):
+                raise PackedError('节点表越界：%d 个节点' % ncnt)
+            o, n, k = struct.unpack_from('>QQI', info, pos)
+            end = info.find(b'\x00', pos + 20)
+            if end < 0:
+                raise PackedError('节点名未终止')
+            try:
+                name = info[pos + 20:end].decode('utf-8')
+            except UnicodeDecodeError:
+                raise PackedError('节点名不是合法 UTF-8')
+            safe_relpath(name)
+            folded = name.casefold()
+            for old in seen:
+                if folded == old.casefold():
+                    raise PackedError('节点名大小写折叠后重复：%r / %r' % (old, name))
+                if folded.startswith(old.casefold() + '/') or old.casefold().startswith(folded + '/'):
+                    raise PackedError('节点路径存在文件/目录前缀冲突：%r / %r' % (old, name))
+            seen.add(name)
+            if o != offset:
+                raise PackedError('节点偏移不连续：%r 声明 %d，应为 %d' % (name, o, offset))
+            if k not in (0, 4):
+                raise PackedError('节点 %r 的类型标记不支持：%d' % (name, k))
+            nodes.append({'name': name, 'offset': o, 'size': n, 'flag': k})
+            offset += n
+            pos = end + 1
+        if pos != len(info):
+            raise PackedError('blocksInfo 末尾有 %d 字节未解释' % (len(info) - pos))
+
+        data_start = align + zlen
+        packed_total = sum(b[1] for b in blocks)
+        if data_start + packed_total != size:
+            raise PackedError('块表与文件长度不一致：数据区 %d 字节，文件只剩 %d 字节'
+                              % (packed_total, size - data_start))
+
+        for u, c, k in blocks:
+            if u <= 0 or u > 4 * 1024 * 1024 or c <= 0:
+                raise PackedError('块长度非法（原始块最大 4 MiB）：原始 %d / 压缩 %d' % (u, c))
+            if k not in (0, 1, 2, 3):
+                raise PackedError('块的压缩标记不支持：%d' % k)
+
+        # 块必须恰好铺满每个非空节点，且不得跨节点边界。
+        i, acc = 0, 0
+        while i < len(nodes) and nodes[i]['size'] == 0:
+            i += 1
+        need = nodes[i]['size'] if i < len(nodes) else 0
+        for idx, (u, c, k) in enumerate(blocks):
+            acc += u
+            while i < len(nodes) and acc == nodes[i]['size']:
+                i, acc = i + 1, 0
+                while i < len(nodes) and nodes[i]['size'] == 0:
+                    i += 1
+                if i < len(nodes):
+                    need = nodes[i]['size']
+            if acc > need:
+                raise PackedError('块 %d 跨越了节点边界' % idx)
+        if i != len(nodes) or acc != 0:
+            raise PackedError('块表没有铺满全部节点')
+
+        used = {k for _, _, k in blocks}
+        codec = 'lzma' if 1 in used else ('lz4hc' if (2 in used or 3 in used) else 'store')
+        return {'version': version, 'revision': revision, 'flags': flags,
+                'codec': codec, 'blocks': blocks, 'nodes': nodes,
+                'data_start': data_start, 'file_size': size}
+
+
+def extract_bundle(bundle, out_dir, progress=None):
+    """把容器内所有节点解到 out_dir（该目录必须为空或不存在）。
+
+    返回 {'codec', 'version', 'nodes', 'files'}。写入使用 'xb'，绝不覆盖。
+    """
+    meta = parse_bundle(bundle)
+    dest = Path(out_dir)
+    created_dest = not dest.exists()
+    source = Path(bundle).resolve()
+    if dest.exists():
+        try:
+            source.relative_to(dest.resolve())
+        except ValueError:
+            pass
+        else:
+            raise PackedError('容器不能位于解包目标目录内部')
+        if not dest.is_dir():
+            raise PackedError('输出位置已存在且不是目录：%s' % dest)
+        if any(dest.iterdir()):
+            raise FileExistsError('输出目录非空：%s' % dest)
+    else:
+        dest.mkdir(parents=True)
+
+    blocks = meta['blocks']
+    total = sum(n['size'] for n in meta['nodes'])
+    bar = progress or Progress(total, '解包中')
+    lz4 = _lz4()
+    idx = 0
+    try:
+        source = Path(bundle)
+        if source.resolve().is_relative_to(dest.resolve()):
+            raise PackedError('容器不能位于解包目标目录内部')
+        with source.open('rb') as f:
+            f.seek(meta['data_start'])
+            for node in meta['nodes']:
+                target = dest / node['name']
+                target.parent.mkdir(parents=True, exist_ok=True)
+                left = node['size']
+                with target.open('xb') as w:
+                    while left > 0:
+                        if idx >= len(blocks):
+                            raise PackedError('块表提前耗尽：%s' % node['name'])
+                        u, c, k = blocks[idx]
+                        idx += 1
+                        blob = f.read(c)
+                        if len(blob) != c:
+                            raise PackedError('数据区被截断：%s' % node['name'])
+                        if k == 1:
+                            blob = _lzma_block_unpack(blob, expected_size=u)
+                        elif k in (2, 3):
+                            try:
+                                blob = lz4.decompress(blob, uncompressed_size=u)
+                            except Exception as exc:
+                                raise PackedError('块解压失败（%s）：%s' % (node['name'], exc))
+                        elif k != 0:
+                            raise PackedError('块的压缩标记不支持：%d' % k)
+                        if len(blob) != u:
+                            raise PackedError('块解压长度不符：%d != %d（%s）' % (len(blob), u, node['name']))
+                        if u > left:
+                            raise PackedError('块越过节点边界：%s' % node['name'])
+                        w.write(blob)
+                        left -= u
+                        bar.add(u, node['name'])
+            if f.tell() != meta['file_size']:
+                raise PackedError('容器数据区末尾有多余字节')
+            if idx != len(blocks):
+                raise PackedError('块表有 %d 个多余块' % (len(blocks) - idx))
+        bar.finish()
+    except BaseException:
+        if created_dest:
+            shutil.rmtree(dest, ignore_errors=True)
+        raise
+    return {'codec': meta['codec'], 'version': meta['version'],
+            'nodes': len(meta['nodes']),
+            'files': [n['name'] for n in meta['nodes']]}
+
+
+# ------------------------------------------------- 成品目录发现 / 命名 / 检查
+def _strip_tags(name):
+    while name.endswith(UNPACK_TAG):
+        name = name[:-len(UNPACK_TAG)]
+    for tag in PACK_TAGS:
+        if name.endswith(tag):
+            return name[:-len(tag)]
+    return name
+
+
+def output_path(root, *, lzma=False, crunch=False, unpack=False):
+    """成品目录（源目录的同级兄弟）。确定性命名，重复调用结果一致。
+
+    - 打包：<名字>_容器版 / _容器LZMA版 / _容器Crunch版 / _容器LZMACrunch版
+    - 拆包：<名字>_拆包版
+    名字里已有的 _拆包版 / _容器*版 会先被剥掉，所以拆包不会嵌套、
+    也不会出现 Game_容器版_拆包版 这种套娃名。
+    """
+    root = Path(root)
+    base = _strip_tags(root.name) or root.name
+    if unpack:
+        return root.with_name(base + UNPACK_TAG)
+    tag = ('_容器LZMA' if lzma else '_容器') + ('Crunch版' if crunch else '版')
+    return root.with_name(base + tag)
+
+
+def _packed_bundles(root):
+    root = Path(root)
+    if not root.is_dir():
+        return []
+    found = [d / BUNDLE_NAME for d in sorted(p for p in root.iterdir()
+                                             if p.is_dir() and p.name.endswith('_Data'))
+             if (d / BUNDLE_NAME).is_file()]
+    direct = root / BUNDLE_NAME
+    if direct.is_file():
+        found.append(direct)
+    return found
+
+
+def _read_marker(root):
+    p = Path(root) / '_pack_info.json'
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding='utf-8'))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def inspect_packed(root, deep=False):
+    """检查一个目录是不是本工具产出的容器包。
+
+    返回 None（不是容器包）/ dict。容器不受支持或存在歧义时抛 PackedError
+    （PackedError 继承 ValueError）。权威的 codec 一律以容器头嗅探为准，
+    _pack_info.json 只用于交叉核对和记录 crunch 标记。
+    """
+    root = Path(root)
+    bundles = _packed_bundles(root)
+    if not bundles:
+        return None
+    marker = _read_marker(root)
+    if marker is None:
+        return None
+    if marker.get('format') != 'unityfs-container' or marker.get('version') != 1:
+        raise PackedError('缺少有效的本工具包标记（_pack_info.json）')
+    if len(bundles) > 1:
+        raise PackedError('存在多个 data.unity3d，无法确定处理哪一个：%s'
+                          % '、'.join(str(b.relative_to(root)) for b in bundles))
+    bundle = bundles[0]
+    meta = parse_bundle(bundle)
+    conflict = False
+    if marker is not None:
+        declared = marker.get('container_codec')
+        if isinstance(declared, str) and declared != meta['codec']:
+            conflict = True
+    crunch = marker.get('crunch') if marker is not None else None
+    crunch_known = isinstance(crunch, bool)
+    result = {
+        'root': str(root),
+        'data_dir': bundle.parent.name if bundle.parent != root else '',
+        'bundle': str(bundle.relative_to(root)).replace('\\', '/'),
+        'codec': meta['codec'],
+        'container_codec': meta['codec'],
+        'crunch': bool(crunch) if crunch_known else False,
+        'crunch_known': crunch_known,
+        'nodes': len(meta['nodes']),
+        'version': meta['revision'],
+        'info': marker,
+        'info_conflict': conflict,
+        'file_size': meta['file_size'],
+    }
+    if deep:
+        result['crunch_deep'] = _scan_crunch(bundle, meta)
+    return result
+
+
+def _scan_crunch(bundle, meta=None):
+    """深度扫描：纹理里是否真的存在 DXT1Crunched(28)/DXT5Crunched(29)。"""
+    meta = meta or parse_bundle(bundle)
+    UnityPy = _need('UnityPy', '解析 Unity 资源')
+    root = Path(bundle).parent
+    hits = 0
+    for node in meta['nodes']:
+        if node['flag'] != 4:
+            continue
+        try:
+            env = UnityPy.load((root / node['name']).read_bytes())
+        except Exception:
+            continue
+        for obj in env.objects:
+            if obj.type.name != 'Texture2D':
+                continue
+            try:
+                d = obj.read()
+            except Exception:
+                continue
+            if int(getattr(d, 'm_TextureFormat', 0) or 0) in (28, 29):
+                hits += 1
+    return hits
 
 
 # ---------------------------------------------------------------- Crunch
@@ -503,21 +916,26 @@ def make_stage(dest):
 
 
 def publish_stage(stage, dest):
-    """把成品搬到最终位置：同盘用原子改名，跨盘退化为复制。"""
+    """复制到目标卷上的隐藏 staging 目录，完成后原子改名发布。"""
+    stage, dest = Path(stage), Path(dest)
+    if dest.exists():
+        raise FileExistsError('目标目录已存在：%s' % dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    sibling = Path(tempfile.mkdtemp(prefix='.' + dest.name + '.publishing-', dir=dest.parent))
+    shutil.rmtree(sibling)
     try:
-        Path(stage).rename(dest)
-        return
-    except OSError:
-        pass
-    hr('   跨盘或权限受限，改为复制到目标位置…')
-    try:
-        shutil.copytree(stage, dest)
-    except OSError as exc:
-        raise SystemExit(
-            '无法把成品写入 %s（%s）。\n'
-            '常见原因：该目录被安全软件/受控文件夹访问限制，或当前 python.exe 未被信任。\n'
-            '办法：把游戏移到普通目录，或改用系统安装的 Python 运行本脚本。\n'
-            '当前成品仍保留在：%s' % (dest, exc, stage))
+        shutil.copytree(stage, sibling)
+        for src in stage.rglob('*'):
+            if src.is_file():
+                rel = src.relative_to(stage)
+                out = sibling / rel
+                if not out.is_file() or src.stat().st_size != out.stat().st_size \
+                        or digest_file(src) != digest_file(out):
+                    raise OSError('发布副本校验失败：%s' % rel)
+        sibling.rename(dest)
+    except BaseException:
+        shutil.rmtree(sibling, ignore_errors=True)
+        raise
     shutil.rmtree(stage, ignore_errors=True)
 
 
@@ -821,6 +1239,327 @@ def expand_argv(argv):
     return argv
 
 
+def _load_unpack_info(root):
+    p = Path(root) / '_unpack_info.json'
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding='utf-8'))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _derive_data_dir(tree):
+    """Derive the data root from disk; marker paths are untrusted metadata."""
+    tree = Path(tree).resolve()
+    if not tree.is_dir():
+        raise PackedError('拆包树不是目录')
+    children = sorted(p for p in tree.iterdir() if p.is_dir() and p.name.endswith('_Data'))
+    if len(children) > 1:
+        raise PackedError('拆包树包含多个 *_Data 子目录')
+    if children:
+        chosen = children[0]
+        safe_relpath(chosen.name)
+        resolved = chosen.resolve()
+        if resolved.parent != tree:
+            raise PackedError('数据目录越出拆包树')
+        return resolved
+    # Root-layout packages put globalgamemanagers/data.unity3d directly in root.
+    if (tree / 'globalgamemanagers').is_file() or (tree / BUNDLE_NAME).is_file():
+        return tree
+    raise PackedError('既没有唯一的 *_Data 子目录，也没有根目录 Unity 标记文件')
+
+
+def _copy_rest(src_root, stage, exclude, archive_nodes=()):
+    """Copy loose files, refusing collision with archive claims regardless of excludes."""
+    src_root, stage = Path(src_root), Path(stage)
+    skip = {str(e).replace('\\', '/').strip('/') for e in exclude}
+    skip |= MARKERS
+    todo = []
+    for item in sorted(src_root.rglob('*')):
+        rel = item.relative_to(src_root)
+        posix = rel.as_posix()
+        if posix in skip or posix.split('/')[0] in MARKERS:
+            continue
+        if is_void(src_root, rel):
+            continue
+        if item.is_file() and item.suffix.lower() in ARCHIVES:
+            continue
+        todo.append((item, rel))
+    bar = Progress(sum(i.stat().st_size for i, _ in todo if i.is_file()), '复制中', unit='bytes')
+    copied = 0
+    node_claims = {str(e).replace('\\', '/').strip('/').casefold() for e in archive_nodes}
+    for item, rel in todo:
+        out = stage / rel
+        folded = rel.as_posix().casefold()
+        if not item.is_dir() and any(folded == n or folded.startswith(n + '/')
+                                     or n.startswith(folded + '/') for n in node_claims):
+            raise PackedError('松散文件与容器节点路径冲突，拒绝覆盖：%s' % rel)
+        if item.is_dir():
+            out.mkdir(parents=True, exist_ok=True)
+            continue
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if out.exists():
+            raise PackedError('复制文件目标已存在，拒绝覆盖：%s' % rel)
+        shutil.copy2(item, out)
+        assert digest_file(item) == digest_file(out), '复制校验失败: %s' % rel
+        bar.add(item.stat().st_size, rel.name)
+        copied += 1
+    bar.finish()
+    return copied
+
+
+def _confirm(args, prompt, noninteractive=6):
+    """返回 None 表示继续，返回 int 表示应以该退出码结束。"""
+    if args.yes:
+        return None
+    try:
+        tty = sys.stdin.isatty()
+    except Exception:
+        tty = False
+    if not tty:
+        hr('!! 非交互环境，请加 --yes 确认。')
+        return noninteractive
+    ans = input(prompt).strip().lower()
+    if ans not in ('y', 'yes'):
+        hr('已取消。')
+        return 0
+    return None
+
+
+def _do_unpack(root, info, dest, args):
+    """拆包到 dest。成功返回 None；返回 int 表示应以该退出码结束（且未写入成品）。"""
+    hr('容器目录 : %s' % root)
+    hr('容器编码 : %s%s' % (info['codec'], '（Crunch 有损，已不可逆）' if info['crunch'] else ''))
+    hr('节点数量 : %d' % info['nodes'])
+    hr('拆包目录 : %s' % dest.name)
+    if args.dry_run:
+        hr('（--dry-run：未写入任何文件）')
+        return None
+    if dest.exists():
+        hr('!! 目标目录已存在，先改名或删除：%s' % dest)
+        return 5
+    code = _confirm(args, '确认拆包到 %s？ [y/N] ' % dest.name)
+    if code is not None:
+        return code
+
+    start = time.perf_counter()
+    stage = make_stage(dest)
+    try:
+        data_dir = info.get('data_dir') or ''
+        target = stage / data_dir if data_dir else stage
+        hr('解开节点…')
+        res = extract_bundle(root / info['bundle'], target)
+        hr('复制其余文件…')
+        archive_nodes = [n['name'] for n in parse_bundle(root / info['bundle'])['nodes']]
+        copied = _copy_rest(root, stage, {info['bundle']}, archive_nodes=archive_nodes)
+        stats = {'format': 'unityfs-container-unpack', 'version': 1,
+                 'root': str(root), 'dest': str(dest), 'data_dir': data_dir,
+                 'container_codec': res['codec'], 'crunch': bool(info['crunch']),
+                 'crunch_known': bool(info.get('crunch_known', False)),
+                 'nodes': res['nodes'], 'version': res['version'],
+                 'copied': copied, 'seconds': round(time.perf_counter() - start, 1),
+                 'source_bundle': info['bundle']}
+        files = [p for p in stage.rglob('*') if p.is_file()]
+        stats['files'] = len(files) + 1
+        stats['output_bytes'] = sum(p.stat().st_size for p in files)
+        (stage / '_unpack_info.json').write_text(
+            json.dumps(stats, ensure_ascii=False, indent=2), encoding='utf-8')
+        publish_stage(stage, dest)
+        hr('')
+        hr('解包完成：%s' % dest)
+        if info['crunch']:
+            hr('  注意：源容器用过 Crunch（有损），这里得到的是 Crunch 后的纹理，')
+            hr('        不是重编码前的原始资源；需要原图请用原始松散目录。')
+        return None
+    except BaseException:
+        hr('!! 失败，中间目录保留在：%s' % stage)
+        raise
+
+
+def cmd_unpack(args):
+    root = Path(args.root or os.getcwd())
+    if root.is_file():
+        root = root.parent
+    if not root.is_dir():
+        hr('!! 目录不存在：%s' % root)
+        return 2
+    try:
+        info = inspect_packed(root)
+    except PackedError as exc:
+        hr('!! 无法识别容器：%s' % exc)
+        return 3
+    if info is None:
+        hr('!! %s 里没有 data.unity3d，不是本工具产出的容器包。' % root.name)
+        return 2
+    dest = output_path(root, unpack=True)
+    code = _do_unpack(root, info, dest, args)
+    return 0 if code is None else code
+
+
+def cmd_repack(args):
+    root = Path(args.root or os.getcwd())
+    if root.is_file():
+        root = root.parent
+    if not root.is_dir():
+        hr('!! 目录不存在：%s' % root)
+        return 2
+
+    target_codec = 'lzma' if args.lzma else 'lz4hc'
+    target_crunch = bool(args.crunch)
+    dest = output_path(root, lzma=args.lzma, crunch=args.crunch)
+    try:
+        info = inspect_packed(root)
+    except PackedError as exc:
+        hr('!! 无法识别容器：%s' % exc)
+        return 3
+
+    source_root = root
+    unpacked = None
+    data_dir = ''
+    if info is not None:
+        tree = root
+        source = {'data_dir': info['data_dir'], 'container_codec': info['codec'],
+                  'crunch': info['crunch'], 'crunch_known': info['crunch_known']}
+        hr('源容器   : %s（%s%s）' % (root.name, info['codec'],
+                                   '，Crunch' if info['crunch'] else ''))
+    else:
+        tree = root
+        source = _load_unpack_info(root)
+        if source is None:
+            hr('!! %s 既不是容器包，也不是本工具的拆包目录。' % root.name)
+            hr('   松散游戏目录请直接用打包模式（--root <游戏目录>）。')
+            return 2
+        hr('源拆包树 : %s（%s%s）' % (root.name,
+                                   source.get('container_codec') or '?',
+                                   '，Crunch' if source.get('crunch') else ''))
+
+    if info is not None:
+        src_codec = info['codec']
+        src_crunch = bool(info['crunch'])
+        known = bool(info.get('crunch_known', False))
+        data_dir = info.get('data_dir') or data_dir
+    else:
+        src_codec = source.get('container_codec') or source.get('codec') or '?'
+        src_crunch = bool(source.get('crunch'))
+        known = bool(source.get('crunch_known', True))
+        data_dir = source.get('data_dir') or data_dir
+
+    if args.dry_run:
+        hr('重打包输出 : %s' % dest)
+        hr('（--dry-run：未解包、未写入任何文件）')
+        return 0
+    if info is not None and not known and not target_crunch:
+        hr('!! 拒绝：源包缺少可信的 Crunch 状态标记，无法确认纹理是否已被有损重编码。')
+        hr('   请使用带有效 _pack_info.json 的原始包，或从原始松散游戏目录重新打包。')
+        return 10
+    if src_crunch and not target_crunch:
+        hr('!! 拒绝：源包用了 Crunch（纹理已被有损重编码），本工具无法还原成原始 DXT。')
+        hr('   改成不带 Crunch 的容器只会在“Crunch 纹理外面再套一层容器”，')
+        hr('   体积与画质都不会回到未 Crunch 的状态。')
+        hr('   要彻底去掉 Crunch，请用原始松散游戏目录重新打包（打包模式）。')
+        return 8
+    if target_crunch and not src_crunch:
+        hr('!! 拒绝：重打包不做新的 Crunch 编码（那会重新解码/编码纹理，风险高）。')
+        hr('   需要 Crunch 请对原始松散目录使用打包模式 --crunch。')
+        return 9
+
+    differing = (src_codec != target_codec) or (src_crunch != target_crunch)
+    if not known:
+        hr('!! 注意：拆包树缺少可信的 Crunch 状态标记。')
+        differing = True
+    if dest.exists():
+        hr('!! 目标目录已存在，未进行拆解：%s' % dest)
+        return 5
+    if differing:
+        hr('模式对比 : 源 %s%s -> 目标 %s%s'
+           % (src_codec, '+Crunch' if src_crunch else '',
+              target_codec, '+Crunch' if target_crunch else ''))
+        code = _confirm(args, '压缩方式与源包不同，确认重新打包到 %s？ [y/N] ' % dest.name,
+                        noninteractive=7)
+    else:
+        code = _confirm(args, '确认重新打包到 %s？ [y/N] ' % dest.name)
+    if code is not None:
+        return code
+
+    # ---- All policy checks and destination preflight precede extraction. ----
+    if info is not None:
+        unpacked = Path(tempfile.mkdtemp(prefix='unityfs-repack-'))
+        try:
+            data_dir = info.get('data_dir') or ''
+            data_target = unpacked / data_dir if data_dir else unpacked
+            data_target.mkdir(parents=True, exist_ok=True)
+            extract_bundle(root / info['bundle'], data_target)
+            archive_nodes = [n['name'] for n in parse_bundle(root / info['bundle'])['nodes']]
+            _copy_rest(root, unpacked, {info['bundle']}, archive_nodes=archive_nodes)
+        except BaseException:
+            shutil.rmtree(unpacked, ignore_errors=True)
+            raise
+        tree = unpacked
+
+    try:
+        data = _derive_data_dir(tree)
+        data_dir = '' if data == tree else data.relative_to(tree).as_posix()
+    except PackedError as exc:
+        hr('!! 无法确定拆包树数据目录：%s' % exc)
+        if unpacked is not None:
+            shutil.rmtree(unpacked, ignore_errors=True)
+        return 4
+
+    nodes, streams, _ = classify(data)
+    if not nodes:
+        hr('!! 拆包树里没有可打包的 SerializedFile / .resS。')
+        return 4
+
+    start = time.perf_counter()
+    stage = make_stage(dest)
+    try:
+        hr('复制其余文件…')
+        exclude = {(data_dir + '/' + n[0]) if data_dir else n[0] for n in nodes}
+        copied = _copy_rest(tree, stage, exclude, archive_nodes=[n[0] for n in nodes])
+
+        bundle_rel = (data_dir + '/' + BUNDLE_NAME) if data_dir else BUNDLE_NAME
+        version = '2021.1.29f1'
+        try:
+            import UnityPy
+            gg = next(n[1] for n in nodes if n[0] == 'globalgamemanagers')
+            version = getattr(UnityPy.load(gg.read_bytes()).file, 'unity_version', version) or version
+        except Exception:
+            pass
+        hr('生成 data.unity3d…')
+        out_bundle = stage / bundle_rel
+        out_bundle.parent.mkdir(parents=True, exist_ok=True)
+        build_bundle(nodes, out_bundle, version, codec=target_codec)
+        hr('校验归档…')
+        verify_bundle(out_bundle, nodes)
+        hr('  全部节点解压后与拆包树逐字节一致')
+
+        stats = {'format': 'unityfs-container', 'version': 1,
+                 'root': str(source_root), 'dest': str(dest),
+                 'container_codec': target_codec, 'crunch': target_crunch,
+                 'nodes': len(nodes), 'copied': copied,
+                 'source_codec': src_codec, 'source_crunch': src_crunch,
+                 'seconds': round(time.perf_counter() - start, 1)}
+        files = [p for p in stage.rglob('*') if p.is_file()]
+        stats['files'] = len(files) + 1
+        stats['output_bytes'] = sum(p.stat().st_size for p in files)
+        (stage / '_pack_info.json').write_text(
+            json.dumps(stats, ensure_ascii=False, indent=2), encoding='utf-8')
+        publish_stage(stage, dest)
+        hr('')
+        hr('重新打包完成：%s' % dest)
+        hr('[repack] 新包已生成: %s' % dest.resolve())
+        hr('[repack] 源目录未改动: %s' % source_root.resolve())
+        return 0
+    except BaseException:
+        hr('!! 失败，中间目录保留在：%s' % stage)
+        raise
+    finally:
+        if unpacked is not None:
+            shutil.rmtree(unpacked, ignore_errors=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description='Unity 容器打包（可选 LZMA / Crunch）')
     ap.add_argument('--root', help='游戏根目录；默认从当前目录向上自动搜索')
@@ -835,12 +1574,24 @@ def main():
     ap.add_argument('--yes', action='store_true', help='跳过确认')
     ap.add_argument('--dry-run', action='store_true', help='只显示检测结果与预估，不写入任何文件')
     ap.add_argument('--scratch', help='Crunch 编码的临时目录；默认自动探测可写位置')
+    ap.add_argument('--unpack', action='store_true',
+                    help='把本工具产出的容器包拆到同级 _拆包版 目录（只读源包）')
+    ap.add_argument('--repack', action='store_true',
+                    help='从拆包目录（或先拆开容器包）按当前 --lzma/--crunch 重新打包')
     args = ap.parse_args(expand_argv(sys.argv)[1:])
 
     try:
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     except Exception:
         pass
+
+    if args.unpack and args.repack:
+        hr('!! --unpack 与 --repack 不能同时使用。')
+        return 1
+    if args.unpack:
+        return cmd_unpack(args)
+    if args.repack:
+        return cmd_repack(args)
 
     print(BANNER)
     if args.lzma:
@@ -959,6 +1710,8 @@ def main():
                 continue
             if item.is_file() and item.suffix.lower() in ARCHIVES:
                 continue
+            if item.is_file() and rel.parent == Path('.') and item.name in MARKERS:
+                continue
             todo.append((item, rel))
         bar = Progress(sum(i.stat().st_size for i, _ in todo if i.is_file()),
                        '复制中', unit='bytes')
@@ -993,16 +1746,17 @@ def main():
             for name, _, _ in nodes:
                 (stage / name).unlink(missing_ok=True)
 
-        stats = {'root': str(root), 'dest': str(dest), 'crunch': args.crunch,
+        stats = {'format': 'unityfs-container', 'version': 1,
+                 'root': str(root), 'dest': str(dest), 'crunch': args.crunch,
                  'container_codec': 'lzma' if args.lzma else 'lz4hc',
                  'nodes': len(nodes), 'copied': copied,
                  'source_bytes': src_total,
                  'seconds': round(time.perf_counter() - start, 1)}
         out_files = [p for p in stage.rglob('*') if p.is_file()]
         stats['output_bytes'] = sum(p.stat().st_size for p in out_files)
-        stats['files'] = len(out_files)
+        stats['files'] = len(out_files) + 1
+        (stage / '_pack_info.json').write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding='utf-8')
         publish_stage(stage, dest)
-        (dest / '_pack_info.json').write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding='utf-8')
         hr('')
         hr('完成：%s' % dest)
         hr('  文件 %d 个，%s -> %s（省 %.1f%%）'
