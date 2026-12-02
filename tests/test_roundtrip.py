@@ -80,8 +80,10 @@ class BundleRoundtripTests(unittest.TestCase):
         start = 12
         for _ in range(2):
             start = raw.index(b'\0', start) + 1
+        version, = struct.unpack_from('>I', raw, 8)
         _, compressed, size, _ = struct.unpack_from('>QIII', raw, start)
-        block_info = (start + 20 + 15) // 16 * 16
+        # Only format 7 and newer align the block table.
+        block_info = (start + 20 + 15) // 16 * 16 if version >= 7 else start + 20
         info = lz4.block.decompress(raw[block_info:block_info + compressed],
                                     uncompressed_size=size)
         count, = struct.unpack_from('>I', info, 16)
@@ -356,6 +358,104 @@ class BundleRoundtripTests(unittest.TestCase):
         self.assertEqual(8, result.returncode, result.stdout + result.stderr)
         self.assertEqual(before, file_hashes(self.base))
         self.assertEqual(siblings, sorted(p.name for p in self.base.iterdir()))
+
+
+class UnityFSFormatVersionTests(unittest.TestCase):
+    """容器格式版本必须跟着引擎走。
+
+    Unity 2019.4.15 之前的引擎只认 UnityFS 6（块表紧接头部、不对齐）；
+    之后的引擎用 7（块表 16 字节对齐）。混用会让播放器读错块表，
+    表现为启动即弹 "Failed to initialize player"。
+    """
+
+    OLD_ENGINE = '2018.4.22f1'
+    NEW_ENGINE = '2021.1.29f1'
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='UnityFS format version ')
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.data = self.base / 'game' / 'Game_Data'
+        self.data.mkdir(parents=True)
+        self.bundle = self.data / 'data.unity3d'
+        self.progress = SilentProgress()
+        payloads = {
+            'globalgamemanagers': (b'player settings\x00' * 65536, 4),
+            'sharedassets0.assets.resS': (random.Random(7).randbytes(4096), 0),
+        }
+        self.nodes = []
+        self.expected = {}
+        for name, (payload, flag) in payloads.items():
+            src = self.data / name
+            src.write_bytes(payload)
+            self.nodes.append((name, src, flag))
+            self.expected[name] = sha256(src)
+
+    def build(self, engine):
+        self.bundle.unlink(missing_ok=True)
+        pack.build_bundle(self.nodes, self.bundle, engine, progress=self.progress)
+        return self.bundle.read_bytes()
+
+    @staticmethod
+    def header(raw):
+        """返回 (格式版本, 块表偏移, 头部固定字段结束偏移, 总长)。"""
+        version, = struct.unpack_from('>I', raw, 8)
+        pos = 12
+        for _ in range(2):
+            pos = raw.index(b'\0', pos) + 1
+        end = pos + 20
+        total, _, _, _ = struct.unpack_from('>QIII', raw, pos)
+        return version, end, total
+
+    def test_layout_follows_engine_version(self):
+        for engine, version, aligned in ((self.OLD_ENGINE, 6, False),
+                                         (self.NEW_ENGINE, 7, True)):
+            with self.subTest(engine=engine):
+                raw = self.build(engine)
+                fmt, end, total = self.header(raw)
+                self.assertEqual(version, fmt)
+                self.assertEqual(len(raw), total)
+                table = (end + 15) // 16 * 16 if aligned else end
+                self.assertEqual(b'\0' * (table - end), raw[end:table])
+                # 块表就落在这里，且能解出全部块
+                zlen, dlen = struct.unpack_from('>II', raw, end - 12)
+                info = lz4.block.decompress(raw[table:table + zlen],
+                                            uncompressed_size=dlen)
+                count, = struct.unpack_from('>I', info, 16)
+                self.assertGreaterEqual(count, 2)
+                pack.verify_bundle(self.bundle, self.nodes, progress=self.progress)
+                self.assertEqual(version, pack.parse_bundle(self.bundle)['version'])
+
+    def test_old_engine_table_starts_right_after_header(self):
+        """格式 6 的块表必须紧接头部：多一个填充字节，旧播放器就会读错。"""
+        raw = self.build(self.OLD_ENGINE)
+        fmt, end, _ = self.header(raw)
+        self.assertEqual(6, fmt)
+        zlen, dlen = struct.unpack_from('>II', raw, end - 12)
+        lz4.block.decompress(raw[end:end + zlen], uncompressed_size=dlen)
+        self.assertNotEqual(0, end % 16)      # 头部长度本来就不是 16 的倍数
+
+    def test_extract_roundtrips_both_versions(self):
+        for engine in (self.OLD_ENGINE, self.NEW_ENGINE):
+            with self.subTest(engine=engine):
+                self.build(engine)
+                dest = self.base / ('unpacked ' + engine)
+                dest.mkdir()
+                info = pack.extract_bundle(self.bundle, dest, progress=self.progress)
+                self.assertEqual(self.expected, file_hashes(dest))
+                self.assertEqual(6 if engine == self.OLD_ENGINE else 7, info['version'])
+
+    def test_archive_layout_thresholds(self):
+        for engine, expected in (('2018.4.22f1', (6, False)),
+                                 ('2019.4.14f1', (6, False)),
+                                 ('2019.4.15f1', (7, True)),
+                                 ('2020.3.34f1', (7, True)),
+                                 ('2021.1.29f1', (7, True)),
+                                 ('2022.3.10f1', (7, True)),
+                                 ('', (6, False)),
+                                 (None, (6, False))):
+            with self.subTest(engine=engine):
+                self.assertEqual(expected, pack.archive_layout(engine))
 
 
 if __name__ == '__main__':
