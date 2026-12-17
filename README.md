@@ -21,6 +21,25 @@
 > 工具本身不做破坏性操作，但任何第三方处理都可能触发意外。
 > 动手前请自行复制一份原始游戏目录。
 
+## 整游戏一并打包 Bundle
+
+拖入游戏目录，勾选 **一并打包 Bundle**，选好压缩模式后照常开始。命令行用 `Pack.bat --root <游戏目录> --with-bundles --yes`，可加 `--lzma`。不勾选时保留原来的整游戏流程。单独拖入 Bundle、aa 或平台目录仍打开单独回封窗口。
+
+- 游戏和数据目录下的 `.bundle` 一起输出到新目录；本工具的旧容器先自动拆开再重打，同模式也会处理。已有输出不会覆盖。原生 UnityFS v7/v8 主容器按块无损重压缩，保留原有纹理编码；不能用它做新的 Crunch 编码。
+- Bundle 跟随 LZ4HC / LZMA，不做 Crunch。重读验证解压流和 CRC；本地二进制目录同步包大小，若有配套 `catalog.hash` 则利用无损重压缩 CRC 不变的性质，保留原目录和哈希。无法验证的 Addressables 包、CRC 不符或格式不支持的包原样保留，并在日志说明。
+
+## 本地 Addressables Bundle 回封
+
+在 GUI 点击 **单独回封 Bundle…**，可直接拖入修改后的文件，或扫描目录后勾选。若未能自动识别原包，选择原游戏或原始 `aa`。以下为命令行目录模式：选择含原始 `catalog.bin` 的 `StreamingAssets/aa`、待回封目录、以及输入以外一个尚不存在的新输出目录。待回封目录只放本批 `.bundle`，路径和文件名必须与原 `aa` 一致（例如 `StandaloneWindows64/example.bundle`）。只做无损重压缩时，复制原包到待回封目录即可；要替换资源，则输入已修改好内容的完整包。
+
+```powershell
+.\Pack.bat bundle --aa original-aa --changes changes --out output-aa --codec lz4hc
+```
+
+`lz4hc`（默认）和 `lzma` 重新压缩；`keep` 保留输入包字节，仅配套更新 catalog。默认更新 CRC 和 BundleSize；`--crc-only` 保留原大小字段。工具在写出前核对原始 CRC，按完整解压数据流计算新 CRC，重新解压复核，并输出同批 bundle、`catalog.bin` 及 `report.json`。**只组合使用同一批输出的 catalog 和包**；这是覆盖树，不是完整的 `aa`。请先在游戏副本测试。
+
+支持 UnityFS v7/v8、二进制 catalog v2、启用非零 CRC 的本地 AssetBundleProvider；不处理远程缓存、签名、缺失的场景依赖或 JSON catalog。纯重压缩不改变解压数据和 CRC。详见 [依赖安装](INSTALL.md)。
+
 ## 已知效果（实测）
 
 | 游戏 | 原始松散 `_Data` | LZ4HC 容器 | 说明 |

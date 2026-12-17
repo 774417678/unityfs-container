@@ -20,13 +20,17 @@ PY_URL = ('https://github.com/astral-sh/python-build-standalone/releases/downloa
           f'{PY_TAG}/cpython-{PY_VERSION}%2B{PY_TAG}-x86_64-pc-windows-msvc-install_only.tar.gz')
 
 DEPS = ['UnityPy==1.25.3', 'lz4==4.4.5', 'numpy==2.3.5',
-        'Pillow==12.0.0', 'texture2ddecoder==1.0.6', 'tkinterdnd2==0.4.2']
+        'Pillow==12.0.0', 'texture2ddecoder==1.0.6', 'tkinterdnd2==0.4.2',
+        'addressablestools==1.1.1']
 # 这两个包捆绑 FMOD 私有库（授权不允许随意再分发），且本工具用不到音频解码
 DROP = ['fmod_toolkit', 'pyfmodex', 'pip']
-VERSION = 'v1.2.0'
+VERSION = 'v1.3.0'
 
 
 def run(cmd, **kw):
+    # Never resolve or uninstall packages in the builder's per-user site.
+    if Path(cmd[0]).name.lower() == 'python.exe':
+        cmd = [cmd[0], '-I', *cmd[1:]]
     print('>', ' '.join(str(c) for c in cmd), flush=True)
     subprocess.run(cmd, check=True, **kw)
 
@@ -59,7 +63,7 @@ def main():
 
         stage = work / 'unityfs-container-portable'
         stage.mkdir()
-        for name in ('pack.py', 'Pack.bat', 'gui.py', 'GUI.bat', 'README.md', 'INSTALL.md',
+        for name in ('pack.py', 'bundle_crc.py', 'Pack.bat', 'gui.py', 'GUI.bat', 'README.md', 'INSTALL.md',
                      'LICENSE', 'THIRD_PARTY_NOTICES.md'):
             shutil.copy2(repo / name, stage / name)
         shutil.copytree(repo / 'licenses', stage / 'licenses')

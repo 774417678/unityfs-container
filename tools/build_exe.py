@@ -25,9 +25,10 @@ APP_DEPS = [
     'Pillow==12.0.0',
     'texture2ddecoder==1.0.6',
     'tkinterdnd2==0.4.2',
+    'addressablestools==1.1.1',
 ]
 APP_NAME = 'unityfs-container'
-VERSION = 'v1.2.0'
+VERSION = 'v1.3.0'
 EXE_NAME = f'{APP_NAME}-{VERSION}'
 
 
@@ -69,14 +70,14 @@ repo = Path(sys.argv[1])
 dist = Path(sys.argv[2])
 datas = [(str(repo / 'crunch'), 'crunch'), (str(repo / 'licenses'), 'licenses')]
 binaries = []
-hidden = {'pack'}
-for package in ('UnityPy', 'lz4', 'numpy', 'PIL', 'texture2ddecoder'):
+hidden = {'pack', 'bundle_crc'}
+for package in ('UnityPy', 'lz4', 'numpy', 'PIL', 'texture2ddecoder', 'addressablestools'):
     d, b, h = collect_all(package)
     datas += d
     binaries += b
     hidden.update(h)
 datas += collect_data_files('tkinterdnd2', include_py_files=True)
-args = [str(repo / 'gui.py'), '--name=unityfs-container-v1.2.0', '--onefile', '--windowed',
+args = [str(repo / 'gui.py'), '--name=' + sys.argv[3], '--onefile', '--windowed',
         '--clean', '--noconfirm', '--collect-all=tkinterdnd2',
         '--add-data=' + str(repo / 'crunch') + ';crunch',
         '--add-data=' + str(repo / 'licenses') + ';licenses']
@@ -91,7 +92,7 @@ run(args)
             # Windows refuses replacing a running EXE; remove the prior build only
             # after callers have exited it, before PyInstaller assembles the new one.
             (dist / f'{EXE_NAME}.exe').unlink()
-        run([str(py), str(builder), str(repo), str(dist)])
+        run([str(py), str(builder), str(repo), str(dist), EXE_NAME])
 
         exe = dist / f'{EXE_NAME}.exe'
         if not exe.is_file() or exe.stat().st_size < 10_000_000:

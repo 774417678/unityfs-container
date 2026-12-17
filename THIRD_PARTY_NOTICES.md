@@ -14,6 +14,7 @@
 | 组件 | 版本 | 协议 |
 |---|---|---|
 | UnityPy | 1.25.3 | MIT |
+| AddressablesToolsPy | 1.1.1 | MIT，原文见 `licenses/AddressablesToolsPy-MIT.txt` |
 | texture2ddecoder | 1.0.6 | MIT |
 | etcpak | 0.9.15 | MIT |
 | astc-encoder-py | 0.1.12 | MIT |

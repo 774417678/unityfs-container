@@ -678,6 +678,10 @@ def _strip_tags(name):
     while name.endswith(UNPACK_TAG):
         name = name[:-len(UNPACK_TAG)]
     for tag in PACK_TAGS:
+        # A previous combined output may have needed a collision suffix.
+        base, sep, tail = name.rpartition(tag + '_Bundle')
+        if sep and (not tail or (tail.startswith('_') and tail[1:].isdigit())):
+            return base
         if name.endswith(tag):
             return name[:-len(tag)]
     return name
@@ -697,6 +701,32 @@ def output_path(root, *, lzma=False, crunch=False, unpack=False):
         return root.with_name(base + UNPACK_TAG)
     tag = ('_容器LZMA' if lzma else '_容器') + ('Crunch版' if crunch else '版')
     return root.with_name(base + tag)
+
+
+def bundle_destination(root, dest):
+    # Preserve the standard output when free; never replace an earlier game.
+    if dest != root and not dest.exists():
+        return dest
+    base = dest.with_name(dest.name + '_Bundle')
+    candidate = base
+    n = 1
+    while candidate == root or candidate.exists():
+        n += 1
+        candidate = base.with_name(base.name + '_' + str(n))
+    return candidate
+
+
+def _include_bundles(data, args, stats=None):
+    if not args.with_bundles:
+        return
+    files = sorted(p for p in data.rglob('*.bundle') if p.is_file())
+    hr('发现 %d 个 Bundle%s' % (len(files), '（仅检测，不修改）' if args.dry_run else ''))
+    if args.dry_run or not files:
+        return
+    from bundle_crc import recompress_game
+    result = recompress_game(data, files, 'lzma' if args.lzma else 'lz4hc', hr)
+    stats['bundles'] = result
+    hr('Bundle：已重压缩 %d 个，原样保留 %d 个。' % (result['processed'], len(result['skipped'])))
 
 
 def _packed_bundles(root):
@@ -1398,6 +1428,42 @@ def cmd_unpack(args):
     return 0 if code is None else code
 
 
+def _recompress_native(root, data, dest, args):
+    """Unity-built player: preserve its directory, node flags and decoded bytes."""
+    from bundle_crc import header, scan
+    if args.crunch:
+        hr('!! 原生容器只支持无损重压缩，不能重新编码 Crunch。')
+        return 9
+    src = data / BUNDLE_NAME
+    with src.open('rb') as f:
+        header(f)
+    hr('识别到原生 UnityFS 主容器，保留现有纹理编码，按块解压并重新打包。')
+    if args.dry_run:
+        _include_bundles(data, args)
+        return 0
+    code = _confirm(args, '确认无损重压缩到 %s？ [y/N] ' % dest.name)
+    if code is not None:
+        return code
+    stage = make_stage(dest)
+    try:
+        rel = src.relative_to(root)
+        _copy_rest(root, stage, {rel.as_posix()})
+        target = stage / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        codec = 'lzma' if args.lzma else 'lz4hc'
+        decoded = scan(src, target, codec)
+        if scan(target) != decoded:
+            raise PackedError('原生主容器回读校验失败')
+        # Do not create a tool marker: this is not a tool-format v7 archive.
+        _include_bundles(target.parent, args, {})
+        publish_stage(stage, dest)
+        hr('重新打包完成：%s' % dest)
+        return 0
+    except BaseException:
+        hr('!! 失败，中间目录保留在：%s' % stage)
+        raise
+
+
 def cmd_repack(args):
     root = Path(args.root or os.getcwd())
     if root.is_file():
@@ -1409,12 +1475,18 @@ def cmd_repack(args):
     target_codec = 'lzma' if args.lzma else 'lz4hc'
     target_crunch = bool(args.crunch)
     dest = output_path(root, lzma=args.lzma, crunch=args.crunch)
+    if args.with_bundles:
+        dest = bundle_destination(root, dest)
     try:
         info = inspect_packed(root)
     except PackedError as exc:
         hr('!! 无法识别容器：%s' % exc)
         return 3
 
+    if info is None and args.with_bundles and not (root / '_pack_info.json').exists():
+        native = _packed_bundles(root)
+        if len(native) == 1:
+            return _recompress_native(root, native[0].parent, dest, args)
     source_root = root
     unpacked = None
     data_dir = ''
@@ -1448,6 +1520,7 @@ def cmd_repack(args):
 
     if args.dry_run:
         hr('重打包输出 : %s' % dest)
+        _include_bundles(root / data_dir if info else _derive_data_dir(root), args)
         hr('（--dry-run：未解包、未写入任何文件）')
         return 0
     if info is not None and not known and not target_crunch:
@@ -1541,6 +1614,7 @@ def cmd_repack(args):
                  'nodes': len(nodes), 'copied': copied,
                  'source_codec': src_codec, 'source_crunch': src_crunch,
                  'seconds': round(time.perf_counter() - start, 1)}
+        _include_bundles(stage / data_dir, args, stats)
         files = [p for p in stage.rglob('*') if p.is_file()]
         stats['files'] = len(files) + 1
         stats['output_bytes'] = sum(p.stat().st_size for p in files)
@@ -1561,7 +1635,17 @@ def cmd_repack(args):
 
 
 def main():
-    ap = argparse.ArgumentParser(description='Unity 容器打包（可选 LZMA / Crunch）')
+    argv = expand_argv(sys.argv)[1:]
+    try:
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+        sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+    except (AttributeError, OSError):
+        pass
+    if argv[:1] == ['bundle']:
+        from bundle_crc import main as bundle_main
+        return bundle_main(argv[1:])
+    ap = argparse.ArgumentParser(description='Unity 容器打包（可选 LZMA / Crunch）',
+                                 epilog='Addressables Bundle 回封：pack.py bundle --help')
     ap.add_argument('--root', help='游戏根目录；默认从当前目录向上自动搜索')
     ap.add_argument('--crunch', action='store_true', help='额外做 Crunch 纹理重编码（有损、功耗上升）')
     ap.add_argument('--quality', type=int, default=255, help='Crunch 质量，默认 255')
@@ -1569,6 +1653,7 @@ def main():
     ap.add_argument('--limit', type=int, default=0, help='只处理前 N 张纹理（试跑用）')
     ap.add_argument('--lzma', action='store_true',
                    help='容器块改用 LZMA（体积更小，但解码更吃 CPU、加载更慢、功耗更高）')
+    ap.add_argument('--with-bundles', action='store_true', help='打包游戏时一并无损重压缩数据目录下的 Bundle')
     ap.add_argument('--loose', action='store_true', help='只写出松散文件，不打包成 data.unity3d')
     ap.add_argument('--crunch-exe', help='crunch_x64.exe 路径')
     ap.add_argument('--yes', action='store_true', help='跳过确认')
@@ -1578,13 +1663,10 @@ def main():
                     help='把本工具产出的容器包拆到同级 _拆包版 目录（只读源包）')
     ap.add_argument('--repack', action='store_true',
                     help='从拆包目录（或先拆开容器包）按当前 --lzma/--crunch 重新打包')
-    args = ap.parse_args(expand_argv(sys.argv)[1:])
+    args = ap.parse_args(argv)
 
-    try:
-        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-    except Exception:
-        pass
-
+    if args.with_bundles and (args.unpack or args.loose):
+        ap.error('--with-bundles 仅用于整游戏打包或重打包')
     if args.unpack and args.repack:
         hr('!! --unpack 与 --repack 不能同时使用。')
         return 1
@@ -1609,6 +1691,9 @@ def main():
     hr('数据目录 : %s' % data.name)
 
     if (data / 'data.unity3d').is_file():
+        if args.with_bundles:
+            args.root = str(root)
+            return cmd_repack(args)
         hr('!! 这个游戏已经是打包状态（存在 data.unity3d），无需再打包。')
         return 3
 
@@ -1633,7 +1718,10 @@ def main():
 
     tag = ('_容器LZMA' if args.lzma else '_容器') + ('Crunch版' if args.crunch else '版')
     dest = root.with_name(root.name + tag)
+    if args.with_bundles:
+        dest = bundle_destination(root, dest)
     if args.dry_run:
+        _include_bundles(data, args)
         hr('目标目录   : %s' % dest.name)
         hr('（--dry-run：未写入任何文件）')
         return 0
@@ -1752,6 +1840,7 @@ def main():
                  'nodes': len(nodes), 'copied': copied,
                  'source_bytes': src_total,
                  'seconds': round(time.perf_counter() - start, 1)}
+        _include_bundles(stage / data.name, args, stats)
         out_files = [p for p in stage.rglob('*') if p.is_file()]
         stats['output_bytes'] = sum(p.stat().st_size for p in out_files)
         stats['files'] = len(out_files) + 1

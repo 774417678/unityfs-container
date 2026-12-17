@@ -30,6 +30,12 @@ unityfs-container-portable/
 py -3 -m pip install "UnityPy==1.25.3" "lz4==4.4.5" "numpy==2.3.5" "Pillow==12.0.0" "texture2ddecoder==1.0.6" "tkinterdnd2==0.4.2"
 ```
 
+Addressables 回封在 GUI 中使用“Addressables Bundle 回封…”。使用本源码并自行管理 Python 时，该模式额外要求 **Python 3.12+**；在运行 GUI/CLI 的同一个解释器安装解析器（传统容器操作不需要它）：
+
+```powershell
+py -3.12 -m pip install "addressablestools==1.1.1"
+```
+
 Python 需带 Tcl/Tk 支持。若不安装 `tkinterdnd2`，GUI 的浏览选择仍可用，但资源管理器拖放不可用。
 
 国内网络建议加镜像：

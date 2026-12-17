@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import threading
+import tempfile
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -318,8 +319,16 @@ class App(RootBase):
         self.path_entry.pack(side='left', fill='x', expand=True, padx=8)
         ttk.Button(row, text='浏览…', command=self._browse).pack(side='left')
         ttk.Button(row, text='探查并加入', command=self._add_entry).pack(side='left', padx=(8, 0))
+        bundle_row = ttk.Frame(outer)
+        bundle_row.pack(fill='x', pady=(8, 0))
+        self.bundle_mode = tk.BooleanVar(self, False)
+        self.bundle_check = ttk.Checkbutton(bundle_row, text='一并打包 Bundle', variable=self.bundle_mode)
+        self.bundle_check.pack(side='left')
+        self.bundle_btn = ttk.Button(bundle_row, text='单独回封 Bundle…', command=self._choose_bundles)
+        self.bundle_btn.pack(side='left', padx=10)
+        ttk.Label(bundle_row, text='勾选后，游戏和 Bundle 一起按下方模式重压缩，输出一份完整游戏。').pack(side='left')
 
-        self.drop = tk.Label(outer, text='将一个或多个目录拖放到此处；会递归查找游戏与已打包目录',
+        self.drop = tk.Label(outer, text='拖入游戏目录，或拖入 .bundle、平台目录、aa 自动选择回封包',
                              relief='groove', bd=1, height=3, background='#f4f6f7', foreground='#3f5966')
         self.drop.pack(fill='x', pady=(10, 8))
         if HAS_DND:
@@ -336,6 +345,10 @@ class App(RootBase):
         self.job_list = tk.Listbox(list_frame, selectmode='extended', height=7, activestyle='dotbox')
         list_scroll = ttk.Scrollbar(list_frame, orient='vertical', command=self.job_list.yview)
         self.job_list.configure(yscrollcommand=list_scroll.set)
+        if HAS_DND:
+            for widget in (self, self.job_list, self.path_entry):
+                widget.drop_target_register(DND_FILES)
+                widget.dnd_bind('<<Drop>>', self._drop)
         self.job_list.pack(side='left', fill='both', expand=True)
         list_scroll.pack(side='right', fill='y')
         queue_actions = ttk.Frame(queue_row)
@@ -388,11 +401,43 @@ class App(RootBase):
 
     def _drop(self, event):
         try:
-            self._add_paths([Path(p) for p in self.tk.splitlist(event.data)])
+            paths = [Path(p) for p in self.tk.splitlist(event.data)]
+            self.after_idle(lambda: self._add_paths(paths))
+            return 'copy'
         except Exception as exc:
             messagebox.showerror('拖放失败', str(exc), parent=self)
 
+    def _choose_bundles(self):
+        selected = self.job_list.curselection()
+        raw = self.path_entry.get().strip().strip('"')
+        if len(selected) > 1 or (not selected and not raw and len(self.jobs) > 1):
+            return messagebox.showinfo('选择游戏', '请先在队列中选中一个游戏。', parent=self)
+        if selected:
+            paths = [self.jobs[selected[0]].path]
+        elif raw:
+            paths = [Path(raw)]
+        else:
+            paths = [job.path for job in self.jobs]
+        self._bundle_dialog(paths)
+
     def _add_paths(self, paths):
+        bundles, other = [], []
+        for path in paths:
+            if (path.suffix.lower() == '.bundle' or path.name.lower() == 'catalog.bin'
+                    or (path / 'catalog.bin').is_file() or (path.parent / 'catalog.bin').is_file()
+                    or (path.is_dir() and not _is_game_root(path) and not _is_packed_root(path)
+                        and (next(path.glob('*.bundle'), None) or next(path.glob('*/*.bundle'), None)))):
+                bundles.append(path)
+            else:
+                other.append(path)
+        if bundles:
+            if self.busy:
+                self.status_var.set('请等待当前任务结束再添加 Bundle。')
+            else:
+                self._bundle_dialog(bundles)
+        if not other:
+            return
+        paths = other
         added = []
         already = {job.key for job in self.jobs}
         if self.current_root:
@@ -448,8 +493,11 @@ class App(RootBase):
         self.busy = running
         self.start_btn.configure(state='disabled' if running else 'normal')
         self.cancel_btn.configure(state='normal' if running else 'disabled')
-        self.mode_box.configure(state='disabled' if running else 'readonly')
-        self.unpack_btn.configure(state='disabled' if running else 'normal')
+        self.bundle_check.configure(state='disabled' if running else 'normal')
+        locked = running
+        self.mode_box.configure(state='disabled' if locked else 'readonly')
+        self.unpack_btn.configure(state='disabled' if locked else 'normal')
+        self.bundle_btn.configure(state='disabled' if running else 'normal')
         if running:
             self.open_btn.configure(state='disabled')
 
@@ -467,6 +515,7 @@ class App(RootBase):
         lzma = '--lzma' in flags
         crunch = '--crunch' in flags
         dry = '--dry-run' in flags
+        include = self.bundle_mode.get()
         if crunch and not messagebox.askyesno(
                 'Crunch 风险确认',
                 'Crunch 为有损纹理编码，会增加游戏运行时 CPU 功耗、发热和加载卡顿。\n\n仍要继续吗？',
@@ -482,9 +531,14 @@ class App(RootBase):
         for job in list(self.jobs):
             if job.kind == 'packed':
                 if dry:
-                    skipped.append((job, '检测模式不处理已打包目录（已跳过）'))
+                    if include:
+                        plan.append(dict(job=job, repack=True, flags=['--dry-run'], lzma=False, crunch=False))
+                    else:
+                        skipped.append((job, '检测模式不处理已打包目录（已跳过）'))
                     continue
                 dest = _output_path(job.path, lzma=lzma, crunch=crunch)
+                if include:
+                    dest = _core().bundle_destination(job.path, dest)
                 if dest != job.path and dest.exists():
                     skipped.append((job, '目标目录已存在：%s（已跳过，源包未改动）' % dest.name))
                     continue
@@ -494,14 +548,17 @@ class App(RootBase):
                 if not job.codec_known or not job.crunch_known:
                     unknown.append(job)
                 elif job.codec == want_codec and job.crunch == crunch:
-                    skipped.append((job, '压缩设置与现有包一致，无需重新打包（已跳过）'))
-                    continue
+                    if not include:
+                        skipped.append((job, '压缩设置与现有包一致，无需重新打包（已跳过）'))
+                        continue
                 else:
                     differing.append(job)
                 plan.append({'job': job, 'repack': True, 'lzma': lzma, 'crunch': crunch,
                              'dest': dest})
             else:
                 dest = job.path.with_name(job.path.name + suffix) if suffix else None
+                if include and dest is not None:
+                    dest = _core().bundle_destination(job.path, dest)
                 if dest is not None and dest.exists():
                     skipped.append((job, '输出目录已存在：%s（已跳过）' % dest.name))
                     continue
@@ -522,6 +579,9 @@ class App(RootBase):
         if not plan:
             self.status_var.set('没有可执行的任务。')
             return
+        if include:
+            for item in plan:
+                item['with_bundles'] = True
         self._begin(plan)
 
     def _confirm_repack(self, differing, unknown, want_label):
@@ -554,6 +614,166 @@ class App(RootBase):
         self.plan = list(plan)
         self._set_running(True)
         self._launch_next()
+
+    def _bundle_dialog(self, paths=()):
+        if self.busy:
+            return
+        dialog = tk.Toplevel(self)
+        dialog.title('Bundle 回封 · 勾选要打包的文件')
+        dialog.transient(self)
+        dialog.grab_set()
+        body = ttk.Frame(dialog, padding=14)
+        body.pack(fill='both', expand=True)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(3, weight=1)
+        aa, out, query, hint = [tk.StringVar(dialog) for _ in range(4)]
+        codec = tk.StringVar(dialog, 'lz4hc')
+        crc_only = tk.BooleanVar(dialog)
+        entries = {}
+        visible = []
+        automatic = ''
+
+        def suggest(*_):
+            nonlocal automatic
+            if out.get() not in ('', automatic) or not aa.get():
+                return
+            root = Path(aa.get())
+            parent = root.parent
+            if parent.name.lower() == 'streamingassets':
+                parent = parent.parent.parent
+            dest = parent / 'aa_回封'
+            n = 1
+            while dest.exists():
+                n += 1
+                dest = parent / f'aa_回封_{n}'
+            automatic = str(dest)
+            out.set(automatic)
+
+        aa.trace_add('write', suggest)
+        def locate(path):
+            base = path if path.is_dir() else path.parent
+            for folder in (base, *base.parents):
+                if (folder / 'catalog.bin').is_file():
+                    return folder
+                if folder == folder.parent:
+                    break
+                for pattern in ('aa/catalog.bin', 'StreamingAssets/aa/catalog.bin', '*_Data/StreamingAssets/aa/catalog.bin'):
+                    hits = list(folder.glob(pattern))
+                    if hits:
+                        return hits[0].parent if len(hits) == 1 else None
+            return None
+
+        def refresh(*_):
+            visible[:] = [p for p in entries if query.get().casefold() in str(p).casefold()]
+            tree.delete(*tree.get_children())
+            for i, p in enumerate(visible):
+                tree.insert('', 'end', iid=str(i), values=('☑' if entries[p] else '☐', p.name, str(p.parent)))
+            hint.set(f'已选 {sum(entries.values())} / {len(entries)}    显示 {len(visible)}' +
+                     ('    请指定原游戏或 aa 目录' if not aa.get() else '    输出包含配套 catalog.bin'))
+
+        def add(items):
+            roots = set()
+            for item in items:
+                path = Path(item).resolve()
+                root = locate(path)
+                if root:
+                    roots.add(root)
+                single = path.is_file() and path.suffix.lower() == '.bundle'
+                if path.name.lower() == 'catalog.bin':
+                    path = path.parent
+                if root and root.is_relative_to(path):
+                    path = root
+                for f in ([path] if single else sorted(path.rglob('*.bundle'))):
+                    if f.is_file():
+                        entries[f] = single or entries.get(f, False)
+            if not aa.get() and len(roots) == 1:
+                aa.set(str(roots.pop()))
+            elif len(roots) > 1:
+                aa.set('')
+            query.set('')
+
+        def browse(field):
+            folder = filedialog.askdirectory(parent=dialog, mustexist=True)
+            if not folder:
+                return
+            if field is out:
+                out.set('')
+                out.set(str(Path(folder) / 'aa_回封'))
+            else:
+                root = locate(Path(folder))
+                if not root:
+                    return messagebox.showerror('未识别', '请选择唯一对应的原游戏或 aa 目录。', parent=dialog)
+                aa.set(str(root))
+                if not entries:
+                    add([root])
+                refresh()
+
+        for row, (title, field) in enumerate((('原始 aa', aa), ('新输出目录', out))):
+            ttk.Label(body, text=title).grid(row=row, column=0, sticky='w')
+            ttk.Entry(body, textvariable=field, width=72).grid(row=row, column=1, sticky='ew', padx=8, pady=4)
+            ttk.Button(body, text='选原游戏 / aa' if not row else '选父目录', command=lambda f=field: browse(f)).grid(row=row, column=2)
+        bar = ttk.Frame(body)
+        bar.grid(row=2, columnspan=3, sticky='ew', pady=8)
+        ttk.Button(bar, text='添加 Bundle…', command=lambda: add(filedialog.askopenfilenames(parent=dialog, filetypes=[('Bundle','*.bundle')]))).pack(side='left')
+        ttk.Button(bar, text='扫描目录…', command=lambda: add(filter(None,[filedialog.askdirectory(parent=dialog)]))).pack(side='left', padx=6)
+        ttk.Label(bar, text='搜索').pack(side='left')
+        ttk.Entry(bar, textvariable=query).pack(side='left', fill='x', expand=True, padx=6)
+        tree = ttk.Treeview(body, columns=('check','file','folder'), show='headings', height=14)
+        for key, title, width in [('check','选择',54), ('file','Bundle 文件名',380), ('folder','来源目录',310)]:
+            tree.heading(key, text=title)
+            tree.column(key, width=width, stretch=key!='check')
+        tree.grid(row=3, columnspan=3, sticky='nsew')
+        scroll = ttk.Scrollbar(body, command=tree.yview)
+        scroll.grid(row=3, column=3, sticky='ns')
+        tree.configure(yscrollcommand=scroll.set)
+        def mark(value, rows=None):
+            for i in (tree.get_children() if rows is None else rows):
+                p = visible[int(i)]
+                entries[p] = not entries[p] if value is None else value
+                tree.set(i,'check','☑' if entries[p] else '☐')
+            hint.set(f'已选 {sum(entries.values())} / {len(entries)}    显示 {len(visible)}')
+        def click(event):
+            row = tree.identify_row(event.y)
+            if row and tree.identify_region(event.x,event.y) == 'cell':
+                mark(None,[row])
+        tree.bind('<Button-1>',click)
+        tree.bind('<space>',lambda e: mark(None, tree.selection()))
+        query.trace_add('write', refresh)
+        for label, value in [('全选当前',True), ('取消当前',False), ('反选',None)]:
+            ttk.Button(bar, text=label, command=lambda v=value: mark(v)).pack(side='left')
+        ttk.Label(body, textvariable=hint).grid(row=4,columnspan=3,sticky='w',pady=6)
+        ttk.Label(body, text='拖入文件自动勾选，拖入目录后点选行。外部改包保留原文件名即可；原包必须未修改。').grid(row=5,columnspan=3,sticky='w')
+        options = ttk.Frame(body)
+        options.grid(row=6,columnspan=3,sticky='ew',pady=8)
+        ttk.Combobox(options, textvariable=codec, values=('lz4hc','lzma','keep'), state='readonly', width=10).pack(side='left')
+        ttk.Checkbutton(options, text='只写 CRC，保留原 BundleSize', variable=crc_only).pack(side='left',padx=8)
+        if HAS_DND:
+            def drop(event):
+                items = dialog.tk.splitlist(event.data)
+                dialog.after_idle(lambda: add(items))
+                return 'copy'
+            for w in (dialog, tree):
+                w.drop_target_register(DND_FILES)
+                w.dnd_bind('<<Drop>>', drop)
+        def submit():
+            files = [str(p) for p, checked in entries.items() if checked]
+            root = Path(aa.get()).resolve()
+            dest = Path(out.get()).resolve()
+            if not files or not aa.get() or not (root/'catalog.bin').is_file():
+                return messagebox.showerror('无法开始', '请勾选 Bundle 并指定含 catalog.bin 的原始 aa。', parent=dialog)
+            if not out.get() or dest.exists() or dest.is_relative_to(root):
+                return messagebox.showerror('无法开始', '请指定原始 aa 之外的新目录。', parent=dialog)
+            with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.json', delete=False) as f:
+                json.dump(files, f)
+            args = ['bundle','--aa',str(root),'--selection',f.name,'--out',str(dest),'--codec',codec.get()]
+            if crc_only.get():
+                args.append('--crc-only')
+            dialog.destroy()
+            self._begin([{'job':Job(root,'bundle'), 'bundle_args':args, 'dest':dest, 'selection':Path(f.name)}])
+        ttk.Button(options,text='开始回封', command=submit).pack(side='right')
+        ttk.Button(options,text='取消',command=dialog.destroy).pack(side='right',padx=8)
+        dialog.bind('<Escape>',lambda _: dialog.destroy())
+        add(paths)
 
     # ------------------------------------------------------------- unpack only
     def _unpack_selected(self):
@@ -602,10 +822,12 @@ class App(RootBase):
         item = self.plan.pop(0)
         job = item['job']
         self.current_root = job.path
-        if item.get('unpack'):
+        if 'bundle_args' in item:
+            cmd = _worker_command(item['bundle_args'])
+        elif item.get('unpack'):
             cmd = _worker_command(['--unpack', '--root', str(job.path), '--yes'])
         elif item.get('repack'):
-            args = ['--repack']
+            args = ['--repack', *item.get('flags', [])]
             if item['lzma']:
                 args.append('--lzma')
             if item['crunch']:
@@ -614,6 +836,8 @@ class App(RootBase):
             cmd = _worker_command(args)
         else:
             cmd = _worker_command(['--root', str(job.path), *item['flags'], '--yes'])
+        if item.get('with_bundles'):
+            cmd.append('--with-bundles')
         self._out_hint = item.get('dest')
         self._current_out = None
         self._dry_run = '--dry-run' in item.get('flags', [])
@@ -629,12 +853,14 @@ class App(RootBase):
                                          errors='replace',
                                          creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except Exception as exc:
+            if item.get('selection'):
+                item['selection'].unlink(missing_ok=True)
             self._append(f'启动失败：{exc}\n')
             self.queue.put(('done', token, 1))
             return
-        threading.Thread(target=self._run, args=(self.proc, token), daemon=True).start()
+        threading.Thread(target=self._run, args=(self.proc, token, item.get('selection')), daemon=True).start()
 
-    def _run(self, proc, token):
+    def _run(self, proc, token, selection=None):
         code = 1
         try:
             for line in proc.stdout:
@@ -645,6 +871,11 @@ class App(RootBase):
             code = proc.wait()
         except Exception as exc:
             self.queue.put(('line', f'读取打包器输出失败：{exc}\n'))
+        if selection:
+            try:
+                selection.unlink(missing_ok=True)
+            except OSError as exc:
+                self.queue.put(('line', str(exc)))
         self.queue.put(('done', token, code))
 
     def _stop_process_tree(self, proc):
