@@ -28,7 +28,7 @@ APP_DEPS = [
     'addressablestools==1.1.1',
 ]
 APP_NAME = 'unityfs-container'
-VERSION = 'v1.3.0'
+VERSION = 'v1.4.0'
 EXE_NAME = f'{APP_NAME}-{VERSION}'
 
 

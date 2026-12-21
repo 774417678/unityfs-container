@@ -1,6 +1,6 @@
-"""Local Addressables binary catalogs and UnityFS 7/8. No CRC bypass."""
+"""Local Addressables binary catalogs and UnityFS 6/7/8. No CRC bypass."""
 from __future__ import annotations
-import argparse, hashlib, io, json, lzma, shutil, struct, sys, tempfile, zlib
+import argparse, hashlib, io, json, lzma, re, shutil, struct, sys, tempfile, zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import lz4.block as lz4
@@ -75,17 +75,35 @@ def cstring(f):
     raise ValueError('unterminated string')
 
 
+def _layout(prefix, flags):
+    fmt, = struct.unpack_from('>I', prefix, 8)
+    revision = prefix[12:].split(b'\0')[1]
+    match = re.match(rb'^(\d+)\.(\d+)\.(\d+)', revision)
+    v = tuple(map(int, match.groups())) if match else (0, 0, 0)
+    if flags & 0x200:
+        # In older releases this is NOT a padding flag. Never interpret those
+        # layouts as plaintext. Version-stripped v8 postdates the flag switch.
+        minimum = {2020: (2020, 3, 34), 2021: (2021, 3, 2), 2022: (2022, 1, 1)}
+        require(v >= minimum.get(v[0], (2023, 0, 0)) or
+                (fmt == 8 and revision == b'0.0.0'), 'unsupported legacy 0x200 flag')
+    end = len(prefix) + 20
+    # Late 2019.4 also shipped aligned archives still marked v6.
+    if fmt >= 7 or (v[0] == 2019 and v >= (2019, 4, 15)):
+        end = (end + 15) & ~15
+    return end
+
+
 def header(f):
     total = f.seek(0, 2); f.seek(0)
     require(f.read(8) == b'UnityFS\0', 'expected UnityFS')
     version, = struct.unpack('>I', f.read(4))
-    require(version in (7, 8), 'expected UnityFS v7/v8')
+    require(version in (6, 7, 8), 'expected UnityFS v6/v7/v8')
     cstring(f); cstring(f)
     pos = f.tell(); f.seek(0); prefix = f.read(pos)
     length, packed, size, flags = struct.unpack('>QIII', f.read(20))
     require(total == length and 0 < packed <= min(total, 64*1024**2), 'file/table size')
     require(flags & 0x40 and not flags & ~0x2ff, 'unsupported layout or encryption')
-    start = (f.tell()+15) & ~15
+    start = _layout(prefix, flags)
     tail = bool(flags & 0x80)
     f.seek(total-packed if tail else start)
     info = io.BytesIO(decode(f.read(packed), size, flags & 63))
@@ -144,10 +162,15 @@ def scan(path, output=None, codec='lz4hc'):
         if output:
             table = bytes(16)+struct.pack('>I',len(entries))+b''.join(entries)+directory
             packed = lz4.compress(table,store_size=False)
-            aligned = (len(prefix)+20+15) & ~15
-            start = (aligned+len(packed)+15) & ~15
+            # Keep the source padding convention; never introduce 0x200.
+            f.seek(len(prefix) + 16)
+            flags = 0x42 | (struct.unpack('>I', f.read(4))[0] & 0x200)
+            aligned = _layout(prefix, flags)
+            start = aligned + len(packed)
+            if flags & 0x200:
+                start = (start + 15) & ~15
             with output.open('xb') as out:
-                out.write(prefix+struct.pack('>QIII',start+tmp.tell(),len(packed),len(table),0x242))
+                out.write(prefix+struct.pack('>QIII',start+tmp.tell(),len(packed),len(table),flags))
                 out.write(bytes(aligned-out.tell())); out.write(packed); out.write(bytes(start-out.tell()))
                 tmp.seek(0); shutil.copyfileobj(tmp,out)
     return crc,digest.hexdigest(),prefix,nodes

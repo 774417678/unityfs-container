@@ -24,7 +24,7 @@ DEPS = ['UnityPy==1.25.3', 'lz4==4.4.5', 'numpy==2.3.5',
         'addressablestools==1.1.1']
 # 这两个包捆绑 FMOD 私有库（授权不允许随意再分发），且本工具用不到音频解码
 DROP = ['fmod_toolkit', 'pyfmodex', 'pip']
-VERSION = 'v1.3.0'
+VERSION = 'v1.4.0'
 
 
 def run(cmd, **kw):

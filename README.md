@@ -25,7 +25,7 @@
 
 拖入游戏目录，勾选 **一并打包 Bundle**，选好压缩模式后照常开始。命令行用 `Pack.bat --root <游戏目录> --with-bundles --yes`，可加 `--lzma`。不勾选时保留原来的整游戏流程。单独拖入 Bundle、aa 或平台目录仍打开单独回封窗口。
 
-- 游戏和数据目录下的 `.bundle` 一起输出到新目录；本工具的旧容器先自动拆开再重打，同模式也会处理。已有输出不会覆盖。原生 UnityFS v7/v8 主容器按块无损重压缩，保留原有纹理编码；不能用它做新的 Crunch 编码。
+- 游戏和数据目录下的 `.bundle` 一起输出到新目录；本工具的旧容器先自动拆开再重打，同模式也会处理。已有输出不会覆盖。原生 UnityFS v6/v7/v8 主容器按块无损重压缩，保留原有纹理编码；不能用它做新的 Crunch 编码。
 - Bundle 跟随 LZ4HC / LZMA，不做 Crunch。重读验证解压流和 CRC；本地二进制目录同步包大小，若有配套 `catalog.hash` 则利用无损重压缩 CRC 不变的性质，保留原目录和哈希。无法验证的 Addressables 包、CRC 不符或格式不支持的包原样保留，并在日志说明。
 
 ## 本地 Addressables Bundle 回封
@@ -38,7 +38,7 @@
 
 `lz4hc`（默认）和 `lzma` 重新压缩；`keep` 保留输入包字节，仅配套更新 catalog。默认更新 CRC 和 BundleSize；`--crc-only` 保留原大小字段。工具在写出前核对原始 CRC，按完整解压数据流计算新 CRC，重新解压复核，并输出同批 bundle、`catalog.bin` 及 `report.json`。**只组合使用同一批输出的 catalog 和包**；这是覆盖树，不是完整的 `aa`。请先在游戏副本测试。
 
-支持 UnityFS v7/v8、二进制 catalog v2、启用非零 CRC 的本地 AssetBundleProvider；不处理远程缓存、签名、缺失的场景依赖或 JSON catalog。纯重压缩不改变解压数据和 CRC。详见 [依赖安装](INSTALL.md)。
+支持 UnityFS v6/v7/v8、二进制 catalog v2、启用非零 CRC 的本地 AssetBundleProvider；不处理远程缓存、签名、缺失的场景依赖或 JSON catalog。纯重压缩不改变解压数据和 CRC。详见 [依赖安装](INSTALL.md)。
 
 ## 已知效果（实测）
 
@@ -154,8 +154,11 @@ GUI 读取命令行输出中的百分比并更新进度条；速度、ETA 和阶
    - `.resource`（FSB5 音频）、`Managed/*.dll`、`StreamingAssets/**`、配置文件 → **不进包**，原样复制
 2. **不改任何引用**：Unity 的序列化引用写的是裸文件名（`sharedassets0.assets.resS`），
    播放器把 `data.unity3d` 挂载进 `_Data` 后按名解析。所以节点名必须**保持原名、原大小写、用 `/` 分隔**。
-3. **写 UnityFS v7**：头 `UnityFS\0` + 版本 7 + `5.x.x` + 引擎版本（从 `globalgamemanagers`
-   自动读取）；块表 LZ4、头后 16 字节对齐、flags `0x42`。
+3. **按播放器写 UnityFS**：从 `globalgamemanagers` 原始序列化头读取版本。缺失时核对同一构建的资源版本，无法确定时停止，不默认写成 Unity 2021。新建主容器使用 LZ4 块表、flags `0x42`：
+   - Unity 5.3–5.6、2017 至 2019.4.14：v6，块表紧接头部。
+   - 2019.4.15 至 2022.1：v7，头后 16 字节对齐。
+   - 2022.2、2023、Unity 6：v8，头后 16 字节对齐。
+   - 以上为写入策略，不是所有原生包的格式断言。重压已有 Bundle 保留实际格式，识别 2019.4.15+ 的对齐 v6，不给旧包新增 `0x200`。不处理加密或不明布局。
 4. **数据块**：128 KiB 一块，逐块 LZ4HC（codec 3）；**压不小的块按原始字节存（codec 0）**，
    所以不会因压缩变差。
 5. **验收**：写完后按块表逐节点解压、比对源文件 SHA-256，再检查目录项/偏移/长度一致，
@@ -178,6 +181,7 @@ GUI 读取命令行输出中的百分比并更新进度条；速度、ETA 和阶
 
 | 现象 | 可能原因 | 处理 |
 |---|---|---|
+| 旧游戏报 `Failed to initialize player` | 旧版错误写成 v7 | 从原始游戏重新打包，或对带有效标记的本工具旧包使用 `--repack`，输出目录不能已存在 |
 | 启动即退出，日志报找不到资源 | 节点名/大小写/斜杠不对 | 检查 `_Data` 里原始文件名，不要改名 |
 | 画面花屏或黑屏 | 把不该进包的文件也包了（如 `.resource`） | 用 `--loose` 输出松散文件对照，逐个排除 |
 | 报 `CRC Mismatch` / `invalid object` | 这是 **Addressables bundle** 场景，不是本工具目标 | 本工具只处理松散 `_Data`，别碰 `StreamingAssets/aa/**` |
@@ -191,9 +195,9 @@ GUI 读取命令行输出中的百分比并更新进度条；速度、ETA 和阶
 
 ## 6. 已知限制与坑
 
-- **只支持“松散 `_Data`”的 Windows 独立构建**。已经是 `data.unity3d` 的构建会直接拒绝（无需再包）。
+- **常规打包只处理松散 `_Data` 的 Windows 独立构建**。工具生成的包请用重打包；原生主容器只支持上述一并打包模式的无损重压缩。
 - **`.resource`（音频/大二进制）默认不进包**：Unity 按文件名单独加载，进包容易失败。
-- **`StreamingAssets` 一律不动**：Addressables/bundle 有自己的 CRC 体系。
+- **`StreamingAssets` 默认不动**：Addressables/bundle 有自己的 CRC 体系。
 - **Crunch 只处理单 mip、边长 4 的倍数、≤4096 的纹理**；多 mip 跳过（避免重采样出错）。
 - **Crunch 需要把 `crunch_x64.exe` 放到本目录**（或用 `--crunch-exe`）。本机已验证版本的
   SHA-256 为 `8ae949bfc3e3e4a1717dca8845ce8ed480638de68cbf1d7cbe912e99e35ce06f`。

@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import bundle_crc
 import pack
+from test_unityfs_header import serialized
 
 
 class CombinedTests(unittest.TestCase):
@@ -33,7 +34,7 @@ class CombinedTests(unittest.TestCase):
 
     def test_combined_and_legacy(self):
         original = self.asset.read_bytes()
-        (self.data / 'globalgamemanagers').write_bytes(b'fixture')
+        (self.data / 'globalgamemanagers').write_bytes(serialized('2021.1.29f1', 22))
         self.run_pack(self.root)
         old = pack.output_path(self.root)
         rel = self.asset.relative_to(self.root)
